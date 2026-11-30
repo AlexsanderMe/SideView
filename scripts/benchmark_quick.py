@@ -28,7 +28,7 @@ from time import monotonic, perf_counter_ns
 import shiboken6
 from PySide6.QtCore import QByteArray, QEventLoop, QObject, Qt, QTimer, QUrl, qVersion
 from PySide6.QtGui import QGuiApplication, QImage
-from PySide6.QtQml import QQmlComponent, QQmlEngine
+from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 
 from sideview import __version__
@@ -110,7 +110,7 @@ def latency_summary(samples_ns: list[int]) -> dict:
 
 
 class SceneGraphProbe:
-    def __init__(self, window: QQuickWindow, projections: list) -> None:
+    def __init__(self, browser, window: QQuickWindow, projections: list) -> None:
         self.lock = Lock()
         self.active = False
         self.pending = {}
@@ -119,15 +119,25 @@ class SceneGraphProbe:
         self.publications = 0
         self.image_size = None
         self.window_swaps = 0
-        for index, projection in enumerate(projections):
-            # frameSynchronized is relayed to the GUI thread, possibly after
-            # frameSwapped. Observe its render-thread precursor directly.
+        # frameSynchronized is relayed to the GUI thread, possibly after
+        # frameSwapped. Observe its render-thread precursor directly.
+        self.connections = [
             projection._framePrepared.connect(
                 lambda revision, i=index: self.synchronized(i, revision),
                 Qt.ConnectionType.DirectConnection,
             )
-        window.beforeSynchronizing.connect(self.begin_sync, Qt.ConnectionType.DirectConnection)
-        window.frameSwapped.connect(self.swapped, Qt.ConnectionType.DirectConnection)
+            for index, projection in enumerate(projections)
+        ]
+        self.connections.extend(
+            [
+                window.beforeSynchronizing.connect(
+                    self.begin_sync, Qt.ConnectionType.DirectConnection
+                ),
+                window.frameSwapped.connect(self.swapped, Qt.ConnectionType.DirectConnection),
+                browser._producer.frameChanged.connect(self.published),
+                browser._controller.frameStreamFrame.connect(self.received),
+            ]
+        )
 
     def begin_sync(self) -> None:
         with self.lock:
@@ -150,7 +160,7 @@ class SceneGraphProbe:
 
     def published(self, image: QImage) -> None:
         # Both this signal and the phase transitions run on the GUI thread.
-        if self.active:
+        if self.active and not image.isNull():
             self.publications += 1
             if self.image_size is None:
                 self.image_size = [image.width(), image.height()]
@@ -159,16 +169,19 @@ class SceneGraphProbe:
         if self.active:
             self.controller_deliveries += 1
 
-    def start(self) -> int:
+    def measure(self, seconds: float) -> dict:
         with self.lock:
             start = perf_counter_ns()
             self.active = True
-        return start
-
-    def stop(self, start: int) -> dict:
-        with self.lock:
-            elapsed = (perf_counter_ns() - start) / 1e9
-            self.active = False
+        try:
+            event_loop_delay(seconds)
+        finally:
+            with self.lock:
+                elapsed = (perf_counter_ns() - start) / 1e9
+                self.active = False
+            for connection in self.connections:
+                QObject.disconnect(connection)
+            self.connections.clear()
         projections = []
         for frames in self.presented:
             revisions = [revision for revision, _ in frames]
@@ -290,26 +303,25 @@ def benchmark(browser, window: QQuickWindow, projections: list, args) -> dict:
             f"{exc}. Browser={diagnostics}, exposed={window.isExposed()}, "
             f"synchronized={len(synchronized)}/{len(projections)}"
         ) from exc
-    for connection in connections:
-        QObject.disconnect(connection)
+    finally:
+        for connection in connections:
+            QObject.disconnect(connection)
     event_loop_delay(args.warmup)
     if "PySide6.QtWidgets" in sys.modules:
         raise RuntimeError("QtWidgets was loaded in the Quick benchmark process")
 
     # Read-only instrumentation of the existing producer and its ingress.
-    probe = SceneGraphProbe(window, projections)
-    browser._producer.frameChanged.connect(probe.published)
-    browser._controller.frameStreamFrame.connect(probe.received)
     mode = browser.property("projectionMode")
     resources = ProcessSampler() if psutil is not None else None
     if resources is not None:
         resources.sample()
         resources.timer.start()
-    start = probe.start()
-    event_loop_delay(args.seconds)
-    streaming = probe.stop(start)
+    try:
+        streaming = SceneGraphProbe(browser, window, projections).measure(args.seconds)
+    finally:
+        if resources is not None:
+            resources.timer.stop()
     if resources is not None:
-        resources.timer.stop()
         resources.sample()
     if streaming["publications"] == 0 or any(
         row["presented"] == 0 for row in streaming["projections"]
@@ -363,6 +375,39 @@ def capture_latency(browser, count: int) -> dict:
     return {"size_px": image_size, **latency_summary(durations)}
 
 
+def run_benchmark(engine: QQmlApplicationEngine, folder: Path, args) -> dict:
+    home = folder / "index.html"
+    home.write_text(HTML, encoding="utf-8")
+    failed = False
+
+    def creation_failed(_url: QUrl) -> None:
+        nonlocal failed
+        failed = True
+
+    engine.objectCreationFailed.connect(creation_failed)
+    engine.setInitialProperties(
+        {
+            "home": QUrl.fromLocalFile(str(home)),
+            "profileRoot": str(folder),
+            "consumers": args.consumers,
+            "capFps": args.fps,
+            "capWidth": args.max_width,
+            "capHeight": args.max_height,
+        }
+    )
+    engine.loadData(QByteArray(QML), QUrl.fromLocalFile(str(folder / "Benchmark.qml")))
+    wait_until(lambda: failed or bool(engine.rootObjects()), "benchmark QML")
+    if failed:
+        raise RuntimeError("Could not load benchmark QML")
+    window = engine.rootObjects()[0]
+    try:
+        browser = window.findChild(QObject, "browser")
+        projections = [window.findChild(QObject, f"projection{i}") for i in range(args.consumers)]
+        return benchmark(browser, window, projections, args)
+    finally:
+        window.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--consumers", type=int, choices=(1, 2), required=True)
@@ -383,37 +428,14 @@ def main() -> int:
 
     app = QGuiApplication([])
     register_types()
-    engine = QQmlEngine()
     with TemporaryDirectory(
         prefix="sideview-quick-bench-", ignore_cleanup_errors=True
     ) as directory:
-        folder = Path(directory)
-        home = folder / "index.html"
-        home.write_text(HTML, encoding="utf-8")
-        component = QQmlComponent(engine)
-        component.setData(QByteArray(QML), QUrl.fromLocalFile(str(folder / "Benchmark.qml")))
-        wait_until(lambda: not component.isLoading(), "benchmark QML")
-        window = component.createWithInitialProperties(
-            {
-                "home": QUrl.fromLocalFile(str(home)),
-                "profileRoot": directory,
-                "consumers": args.consumers,
-                "capFps": args.fps,
-                "capWidth": args.max_width,
-                "capHeight": args.max_height,
-            }
-        )
-        if window is None:
-            raise RuntimeError("\n".join(error.toString() for error in component.errors()))
+        engine = QQmlApplicationEngine()
         try:
-            browser = window.findChild(QObject, "browser")
-            projections = [
-                window.findChild(QObject, f"projection{i}") for i in range(args.consumers)
-            ]
-            results = benchmark(browser, window, projections, args)
+            results = run_benchmark(engine, Path(directory), args)
         finally:
-            window.close()
-            shiboken6.delete(window)
+            shiboken6.delete(engine)
             app.processEvents()
     report = json.dumps(
         {

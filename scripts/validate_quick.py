@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
 
+import shiboken6
 from PySide6.QtCore import QByteArray, QEventLoop, QObject, QTimer, QUrl
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QWindow
 from PySide6.QtQml import QQmlApplicationEngine
@@ -187,6 +188,9 @@ def run(root: QWindow) -> None:
     print("First PNG contains the expected page pixels.", flush=True)
     wait_until(lambda: preview_has_color("#d68139"), "first projection pixels")
     print("First QML projection contains the expected page pixels.", flush=True)
+    if sys.platform == "darwin":
+        evaluate(r"throw '\u0000detail'", expect_error=True)
+        print("WKWebView reported a nonempty diagnostic for an exception with a leading NUL.")
     evaluate("window.animate()")
     assert (host.x(), host.y(), host.width(), host.height()) == (12, 40, 620, 460)
     assert host not in QGuiApplication.topLevelWindows()
@@ -323,16 +327,7 @@ def verify_unavailable(root: QWindow) -> None:
     assert browser.property("overlayState") == "placeholder"
 
 
-def main() -> int:
-    parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--expect-unavailable", action="store_true")
-    app = QGuiApplication(sys.argv)
-    options = parser.parse_args(app.arguments()[1:])
-    app.setQuitOnLastWindowClosed(False)
-    register_types()
-    register_types()
-    assert "PySide6.QtWidgets" not in sys.modules
-    engine = QQmlApplicationEngine()
+def validate(app: QGuiApplication, *, expect_unavailable: bool) -> int:
     with TemporaryDirectory(prefix="sideview-quick-", ignore_cleanup_errors=True) as directory:
         folder = Path(directory)
         web = folder / "web"
@@ -344,37 +339,57 @@ def main() -> int:
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                home_url = QUrl(f"http://127.0.0.1:{server.server_port}/index.html")
-                engine.setInitialProperties(
-                    {"home": home_url, "profileRoot": str(folder / "profile")}
-                )
-                engine.loadData(QByteArray(QML), QUrl.fromLocalFile(str(folder / "Smoke.qml")))
-                if not engine.rootObjects():
-                    return 1
+                engine = QQmlApplicationEngine()
+                try:
+                    home_url = QUrl(f"http://127.0.0.1:{server.server_port}/index.html")
+                    engine.setInitialProperties(
+                        {"home": home_url, "profileRoot": str(folder / "profile")}
+                    )
+                    engine.loadData(QByteArray(QML), QUrl.fromLocalFile(str(folder / "Smoke.qml")))
+                    roots = engine.rootObjects()
+                    if not roots:
+                        return 1
+                    root = roots[0]
 
-                def verify() -> None:
-                    try:
-                        root = engine.rootObjects()[0]
-                        if options.expect_unavailable:
-                            verify_unavailable(root)
+                    def verify() -> None:
+                        try:
+                            if expect_unavailable:
+                                verify_unavailable(root)
+                            else:
+                                run(root)
+                        except Exception:
+                            traceback.print_exc()
+                            app.exit(1)
                         else:
-                            run(root)
-                        root.close()
-                    except Exception:
-                        traceback.print_exc()
-                        app.exit(1)
-                    else:
-                        app.quit()
+                            app.quit()
 
-                QTimer.singleShot(0, verify)
-                result = app.exec()
+                    QTimer.singleShot(0, verify)
+                    try:
+                        result = app.exec()
+                    finally:
+                        root.close()
+                finally:
+                    shiboken6.delete(engine)
+                    app.processEvents()
             finally:
                 server.shutdown()
                 thread.join()
-    mode = "unavailable hosting" if options.expect_unavailable else "native hosting"
+    mode = "unavailable hosting" if expect_unavailable else "native hosting"
     if result == 0:
         print(f"SideView Qt Quick integration passed ({app.platformName()}, {mode})")
     return result
+
+
+def main() -> int:
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--expect-unavailable", action="store_true")
+    app = QGuiApplication(sys.argv)
+    options = parser.parse_args(app.arguments()[1:])
+    app.setQuitOnLastWindowClosed(False)
+    register_types()
+    register_types()
+    assert "PySide6.QtWidgets" not in sys.modules
+    return validate(app, expect_unavailable=options.expect_unavailable)
 
 
 if __name__ == "__main__":

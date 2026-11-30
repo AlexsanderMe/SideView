@@ -134,7 +134,10 @@ class NativeBackend:
         )
         self._javascript_callbacks: dict[tuple[int, int], ctypes._CFuncPtr] = {}
         self._callbacks: dict[int, ctypes._CFuncPtr] = {}
-        self._policy_callbacks: dict[int, ctypes._CFuncPtr] = {}
+        self._policy_callbacks: dict[int, PolicyCallback] = {}
+        # A synchronous policy may destroy its own handle. The native
+        # trampoline belongs to the backend so removing the policy is safe.
+        self._policy_trampoline = self._policy_callback_type(self._dispatch_policy)
         self._capture_callbacks: dict[int, ctypes._CFuncPtr] = {}
         self._configure_signatures()
 
@@ -208,19 +211,18 @@ class NativeBackend:
         if not handle:
             return
 
+        native_handle = ctypes.c_void_p(handle)
         if callback is None:
-            self._policy_callbacks.pop(int(handle), None)
-            self._lib.nwv_set_policy_callback(
-                ctypes.c_void_p(handle), self._policy_callback_type(), None
-            )
+            self._policy_callbacks.pop(handle, None)
+            self._lib.nwv_set_policy_callback(native_handle, self._policy_callback_type(), None)
             return
 
-        def trampoline(_user_data: int, event_type: int, message_ptr: int) -> int:
-            return 1 if callback(event_type, self._decode_message(message_ptr)) else 0
+        self._policy_callbacks[handle] = callback
+        self._lib.nwv_set_policy_callback(native_handle, self._policy_trampoline, native_handle)
 
-        c_callback = self._policy_callback_type(trampoline)
-        self._policy_callbacks[int(handle)] = c_callback
-        self._lib.nwv_set_policy_callback(ctypes.c_void_p(handle), c_callback, None)
+    def _dispatch_policy(self, handle: int, event_type: int, message_ptr: int) -> int:
+        callback = self._policy_callbacks.get(handle)
+        return int(bool(callback and callback(event_type, self._decode_message(message_ptr))))
 
     def set_capture_callback(self, handle: int, callback: CaptureCallback | None) -> None:
         if not handle:

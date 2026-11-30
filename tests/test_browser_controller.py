@@ -1,3 +1,6 @@
+import ctypes
+from weakref import ref
+
 from sideview._backend import NativeBackend
 from sideview._controller import BrowserController
 
@@ -21,6 +24,39 @@ class _Backend:
 
     def destroy(self, _handle):
         pass
+
+
+def test_native_policy_dispatch_survives_handle_destruction(monkeypatch, tmp_path):
+    class Library:
+        def nwv_set_policy_callback(self, _handle, callback, user_data):
+            self.policy = ref(callback)
+            self.user_data = user_data
+
+        def nwv_destroy(self, _handle):
+            pass
+
+        def ask(self):
+            return self.policy()(self.user_data, NativeBackend.EVENT_DOWNLOAD_REQUESTED, None)
+
+    library = Library()
+    monkeypatch.setattr(NativeBackend, "_resolve_library", lambda self: tmp_path / "native-library")
+    monkeypatch.setattr(NativeBackend, "_configure_signatures", lambda self: None)
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: library)
+    backend = NativeBackend()
+    handle = 7
+    decisions = []
+
+    def close_during_policy(event, _url):
+        decisions.append(event)
+        backend.destroy(handle)
+        return False
+
+    backend.set_policy_callback(handle, close_during_policy)
+    assert library.ask() == 0
+    assert decisions == [NativeBackend.EVENT_DOWNLOAD_REQUESTED]
+    assert library.policy() is not None
+    assert library.ask() == 0
+    assert len(decisions) == 1
 
 
 def test_quick_stream_delivers_latest_and_invalidates_old_callbacks(app):

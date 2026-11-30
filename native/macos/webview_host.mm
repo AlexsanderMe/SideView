@@ -72,7 +72,8 @@ bool ask_policy(Host *host, int event_type, NSString *message = @"") {
         return false;
     }
 
-    return host->policy_callback(host->policy_user_data, event_type, [message UTF8String]) != 0;
+    const bool allowed = host->policy_callback(host->policy_user_data, event_type, [message UTF8String]) != 0;
+    return allowed && !host->destroyed;
 }
 
 void emit_event(Host *host, int event_type, NSString *message = @"") {
@@ -117,7 +118,7 @@ void resize_host(Host *host, int width, int height) {
         return;
     }
 
-    NSRect frame = NSMakeRect(0, 0, width, height);
+    NSRect frame = NSMakeRect(0, 0, std::max(0, width), std::max(0, height));
     [host->container setFrame:frame];
     [host->webview setFrame:frame];
 }
@@ -453,10 +454,10 @@ NWV_EXPORT uintptr_t nwv_get_native_view(void *handle) {
 
 NWV_EXPORT void nwv_destroy(void *handle) {
     auto *host_handle = static_cast<HostHandle *>(handle);
-    if (!host_handle) {
+    auto host = get_host(handle);
+    if (!host || host->destroyed) {
         return;
     }
-    auto host = host_handle->host;
 
     run_on_main_sync(^{
         host->destroyed = true;
@@ -626,9 +627,12 @@ NWV_EXPORT int nwv_quick_eval_js(
             }
 
             if (error) {
-                NSString *message = error.userInfo[@"WKJavaScriptExceptionMessage"];
-                message = message.length ? message : error.localizedDescription;
-                callback(user_data, request_id, 0, message.UTF8String);
+                id detail = error.userInfo[@"WKJavaScriptExceptionMessage"];
+                const char *text = [detail isKindOfClass:NSString.class] ? [detail UTF8String] : nullptr;
+                if (!text || !*text) {
+                    text = error.localizedDescription.UTF8String;
+                }
+                callback(user_data, request_id, 0, text && *text ? text : "WKWebView script execution failed.");
                 return;
             }
 

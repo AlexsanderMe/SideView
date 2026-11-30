@@ -39,6 +39,7 @@ typedef void (*nwv_event_callback)(void *user_data, int event_type, const void *
 typedef int (*nwv_policy_callback)(void *user_data, int event_type, const void *message);
 typedef void (*nwv_quick_js_callback)(void *user_data, int request_id, int success, const void *result_or_error);
 
+/* NEXT and PREVIOUS are supported by the Windows backend. */
 typedef enum nwv_quick_focus_reason {
     NWV_QUICK_FOCUS_PROGRAMMATIC = 0,
     NWV_QUICK_FOCUS_NEXT = 1,
@@ -102,8 +103,8 @@ NWV_EXPORT int nwv_set_zoom_factor(void *handle, double factor);
 NWV_EXPORT double nwv_get_zoom_factor(void *handle);
 
 #if defined(__linux__)
-/* Returns a handle with a realized, unmapped X11 window. Reparent the XID
- * from nwv_get_native_view before showing it with nwv_quick_set_visible. */
+/* Returns a handle with a realized, unmapped X11 window. The embedding host
+ * reparents and maps the XID from nwv_get_native_view when showing it. */
 NWV_EXPORT void *nwv_quick_create(const nwv_options *options);
 #endif
 

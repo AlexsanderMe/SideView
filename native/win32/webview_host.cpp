@@ -10,6 +10,7 @@
 #include <cwctype>
 #include <cwchar>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -49,6 +50,7 @@ struct Host {
     HWND parent = nullptr;
     HWND hwnd = nullptr;
     ComPtr<ICoreWebView2Controller> controller;
+    std::optional<RECT> controller_bounds;
     ComPtr<ICoreWebView2> webview;
     ComPtr<ICoreWebView2_2> webview2;
     ComPtr<ICoreWebView2_4> webview4;
@@ -77,8 +79,9 @@ struct Host {
     uint64_t frame_stream_generation = 0;
     uint64_t screencast_command_id = 0;
     ScreencastState screencast_state = ScreencastState::stopped;
+    // Pending until set. An empty result means ready, otherwise it holds the error.
+    std::optional<std::wstring> initialization_result;
     bool visible = true;
-    bool init_failed = false;
     bool destroyed = false;
 };
 
@@ -101,13 +104,29 @@ void emit_event(Host *host, int event_type, const wchar_t *message = L"") {
     }
 }
 
-void emit_init_failure(Host *host, const wchar_t *message) {
-    if (host->init_failed) {
+void emit_initialization_result(Host *host) {
+    if (!host->initialization_result || !host->callback || host->destroyed) {
         return;
     }
-    host->init_failed = true;
-    emit_event(host, NWV_EVENT_NAVIGATION_FAILED, message);
-    emit_event(host, NWV_EVENT_INIT_FAILED, message);
+    const auto &message = *host->initialization_result;
+    if (message.empty()) {
+        emit_event(host, NWV_EVENT_READY);
+        return;
+    }
+
+    const auto callback = host->callback;
+    const auto user_data = host->callback_user_data;
+    emit_event(host, NWV_EVENT_NAVIGATION_FAILED, message.c_str());
+    if (host->callback == callback && host->callback_user_data == user_data) {
+        emit_event(host, NWV_EVENT_INIT_FAILED, message.c_str());
+    }
+}
+
+void complete_initialization(Host *host, const wchar_t *message = L"") {
+    if (!host->destroyed && !host->initialization_result) {
+        host->initialization_result.emplace(message);
+        emit_initialization_result(host);
+    }
 }
 
 void sync_visibility(Host *host) {
@@ -159,30 +178,32 @@ void sync_bounds_to_parent(Host *host) {
     }
 
     RECT parent_rect {};
-    if (!GetClientRect(host->parent, &parent_rect)) {
+    RECT host_rect {};
+    if (!GetClientRect(host->parent, &parent_rect) || !GetClientRect(host->hwnd, &host_rect)) {
         return;
     }
 
     // QWidget geometry is expressed in device-independent pixels. The native
     // parent client rect is the authoritative raw-pixel size for both the
     // child HWND and WebView2, including per-monitor DPI transitions.
-    if (!SetWindowPos(
-        host->hwnd,
-        nullptr,
-        0,
-        0,
-        parent_rect.right - parent_rect.left,
-        parent_rect.bottom - parent_rect.top,
-        SWP_NOZORDER | SWP_NOACTIVATE
-    )) {
-        return;
+    if (!EqualRect(&parent_rect, &host_rect)) {
+        if (!SetWindowPos(
+            host->hwnd,
+            nullptr,
+            0,
+            0,
+            parent_rect.right - parent_rect.left,
+            parent_rect.bottom - parent_rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE
+        ) || host->destroyed || !GetClientRect(host->hwnd, &host_rect)) {
+            return;
+        }
     }
 
-    if (host->controller) {
-        RECT host_rect {};
-        if (GetClientRect(host->hwnd, &host_rect)) {
-            host->controller->put_Bounds(host_rect);
-        }
+    auto controller = host->controller;
+    if (controller && (!host->controller_bounds || !EqualRect(&*host->controller_bounds, &host_rect))
+        && SUCCEEDED(controller->put_Bounds(host_rect))) {
+        host->controller_bounds = host_rect;
     }
 }
 
@@ -459,9 +480,8 @@ bool start_screencast(const std::shared_ptr<Host> &host, bool report_failure) {
                     host->screencast_state = ScreencastState::running;
                     if (FAILED(status) && host->frame_stream_generation == generation) {
                         fail_frame_stream(host.get(), error);
-                    } else {
-                        update_frame_stream(host, true);
                     }
+                    update_frame_stream(host, true);
                     return S_OK;
                 }
             ).Get()
@@ -695,9 +715,11 @@ void attach_events(const std::shared_ptr<Host> &host) {
             [weak_host](ICoreWebView2Controller *, ICoreWebView2MoveFocusRequestedEventArgs *args) -> HRESULT {
                 auto host = weak_host.lock();
                 COREWEBVIEW2_MOVE_FOCUS_REASON reason {};
-                if (!host || host->destroyed || FAILED(args->get_Reason(&reason))) {
+                if (!host || host->destroyed || !args || FAILED(args->get_Reason(&reason))) {
                     return S_OK;
                 }
+                // Qt Quick resolves traversal after this handler returns. Keep WebView2's
+                // native fallback available when the callback cannot transfer focus.
                 if (reason == COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT) {
                     emit_event(host.get(), NWV_EVENT_MOVE_FOCUS_REQUESTED, L"next");
                 } else if (reason == COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS) {
@@ -931,7 +953,7 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
                     return S_OK;
                 }
                 if (FAILED(result) || !environment) {
-                    emit_init_failure(host.get(), L"Failed to create WebView2 environment");
+                    complete_initialization(host.get(), L"Failed to create WebView2 environment");
                     return result;
                 }
 
@@ -950,7 +972,7 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
                                 if (controller) {
                                     controller->Close();
                                 }
-                                emit_init_failure(host.get(), L"Failed to create WebView2 controller");
+                                complete_initialization(host.get(), L"Failed to create WebView2 controller");
                                 return controller_result;
                             }
 
@@ -958,7 +980,7 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
                             const HRESULT webview_result = controller->get_CoreWebView2(&webview);
                             if (FAILED(webview_result) || !webview) {
                                 controller->Close();
-                                emit_init_failure(host.get(), L"Failed to obtain WebView2 from its controller");
+                                complete_initialization(host.get(), L"Failed to obtain WebView2 from its controller");
                                 return FAILED(webview_result) ? webview_result : E_FAIL;
                             }
                             host->controller = controller;
@@ -973,13 +995,13 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
                                 sync_visibility(host.get());
                             }
 
-                            emit_event(host.get(), NWV_EVENT_READY);
+                            complete_initialization(host.get());
                             return S_OK;
                         }
                     ).Get()
                 );
                 if (FAILED(start_result) && !host->destroyed) {
-                    emit_init_failure(host.get(), L"Failed to start creating the WebView2 controller");
+                    complete_initialization(host.get(), L"Failed to start creating the WebView2 controller");
                     return start_result;
                 }
                 return S_OK;
@@ -1059,9 +1081,13 @@ NWV_EXPORT void nwv_set_event_callback(void *handle, nwv_event_callback callback
         return;
     }
     auto host = host_handle->host;
+    if (host->destroyed || (host->callback == callback && host->callback_user_data == user_data)) {
+        return;
+    }
 
     host->callback = callback;
     host->callback_user_data = user_data;
+    emit_initialization_result(host.get());
 }
 
 NWV_EXPORT void nwv_set_policy_callback(void *handle, nwv_policy_callback callback, void *user_data) {

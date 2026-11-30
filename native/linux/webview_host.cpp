@@ -34,6 +34,7 @@ struct Session {
 
 struct Host {
     GtkWidget *plug = nullptr;
+    GdkWindow *plug_window = nullptr;
     WebKitWebView *webview = nullptr;
     Session *session = nullptr;
     WebKitUserContentManager *content_manager = nullptr;
@@ -302,26 +303,35 @@ void on_webview_destroy(GtkWidget *widget, Host *host) {
     g_cancellable_cancel(host->cancellable);
 }
 
-void on_plug_destroy(GtkWidget *, Host *host) {
-    host->plug = nullptr;
-    host->native_view = 0;
-}
-
 GdkFilterReturn on_plug_xevent(GdkXEvent *native_event, GdkEvent *, gpointer data) {
     const auto *event = static_cast<const XEvent *>(native_event);
-    auto *plug = GTK_WIDGET(data);
-    GdkWindow *window = gtk_widget_get_window(plug);
-    if (event->type != DestroyNotify || !window || event->xdestroywindow.window != GDK_WINDOW_XID(window)) {
+    auto *host = static_cast<Host *>(data);
+    if (event->type != DestroyNotify || event->xdestroywindow.window != host->native_view) {
         return GDK_FILTER_CONTINUE;
     }
 
     // Let GTK release its frame clock before GDK handles the external destruction.
     // Unmapping the GtkPlug still sends XEmbed requests to the already-dead XID.
-    GdkDisplay *display = gdk_window_get_display(window);
+    HostGuard guard(host);
+    GdkDisplay *display = gdk_window_get_display(host->plug_window);
     gdk_x11_display_error_trap_push(display);
-    gtk_widget_destroy(plug);
+    gtk_widget_destroy(host->plug);
     gdk_x11_display_error_trap_pop_ignored(display);
     return GDK_FILTER_REMOVE;
+}
+
+void detach_plug(GtkWidget *plug, Host *host) {
+    if (host->plug_window) {
+        gdk_window_remove_filter(host->plug_window, on_plug_xevent, host);
+        g_clear_object(&host->plug_window);
+    }
+    g_signal_handlers_disconnect_by_data(plug, host);
+    host->plug = nullptr;
+    host->native_view = 0;
+}
+
+void on_plug_destroy(GtkWidget *plug, Host *host) {
+    detach_plug(plug, host);
 }
 
 void finish_script(GObject *source, GAsyncResult *result, gpointer user_data) {
@@ -773,11 +783,13 @@ Host *create_host(const nwv_options *options, bool show_immediately) {
         gtk_widget_realize(host->plug);
     }
     host->native_view = static_cast<uintptr_t>(gtk_plug_get_id(GTK_PLUG(host->plug)));
-    if (!host->native_view) {
+    GdkWindow *window = gtk_widget_get_window(host->plug);
+    if (!host->native_view || !window) {
         nwv_destroy(host);
         return nullptr;
     }
-    gdk_window_add_filter(gtk_widget_get_window(host->plug), on_plug_xevent, host->plug);
+    host->plug_window = GDK_WINDOW(g_object_ref(window));
+    gdk_window_add_filter(host->plug_window, on_plug_xevent, host);
     return host;
 }
 
@@ -825,8 +837,9 @@ NWV_EXPORT void nwv_destroy(void *handle) {
     if (host->webview) {
         webkit_web_view_stop_loading(host->webview);
     }
-    if (host->plug) {
-        gtk_widget_destroy(host->plug);
+    if (auto *plug = host->plug) {
+        detach_plug(plug, host);
+        gtk_widget_destroy(plug);
     }
     host->webview = nullptr;
     if (host->content_manager) {
