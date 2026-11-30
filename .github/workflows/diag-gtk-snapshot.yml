@@ -1,0 +1,37 @@
+name: GTK snapshot mapping diagnostics
+
+on:
+  push:
+    branches: [diag/gtk-snapshot-mapping]
+
+permissions:
+  contents: read
+
+jobs:
+  x11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GDK_BACKEND: x11
+      WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth
+          pkg-config --modversion gtk+-x11-3.0 webkit2gtk-4.1
+      - name: Build the native probe
+        run: |
+          build="$RUNNER_TEMP/build"
+          cmake -S native -B "$build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$build" --parallel 2
+          g++ -std=c++17 -Wall -Wextra native/diagnostics/verify-gtk-snapshot.cpp \
+            -I native -L "$build" -Wl,-rpath,"$build" -lsideview_native \
+            $(pkg-config --cflags --libs gtk+-x11-3.0 x11) -o "$build/verify"
+      - name: Compare an unmapped and a mapped foreign XID
+        run: |
+          xvfb-run -a "$RUNNER_TEMP/build/verify" unmapped
+          xvfb-run -a "$RUNNER_TEMP/build/verify" mapped
