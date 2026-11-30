@@ -64,7 +64,7 @@ try:
                 cases[name](app, patch) if needs_patch else cases[name](app)
 except BaseException:
     print(f"Attempt {attempt}, case {name}")
-    for event in events:
+    for event in tuple(events):
         print(event)
     for producer in list(producers)[-3:]:
         print(id(producer._decode_result), producer._capture, producer._decode,
