@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SideView Demo Page</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    font: 16px/1.55 system-ui, sans-serif;
+  }
+  body {
+    margin: 0;
+    padding: clamp(1rem, 5vw, 3rem);
+  }
+  main {
+    max-width: 46rem;
+    margin: auto;
+  }
+  h1 {
+    line-height: 1.15;
+    margin-top: 0;
+  }
+  button, input {
+    font: inherit;
+    padding: 0.5rem 0.75rem;
+  }
+  input {
+    box-sizing: border-box;
+    display: block;
+    width: min(100%, 26rem);
+    margin-top: 0.25rem;
+  }
+  .track {
+    height: 1rem;
+    margin: 1.5rem 0;
+    border-radius: 1rem;
+    background: #cad5e3;
+  }
+  .marker {
+    width: 24%;
+    height: 100%;
+    border-radius: inherit;
+    background: #2366c0;
+    animation: travel 2.5s ease-in-out infinite alternate;
+  }
+  @keyframes travel {
+    to { transform: translateX(316%); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .marker { animation: none; }
+  }
+  section {
+    border-top: 1px solid #8694a8;
+    min-height: 75vh;
+    padding-top: 1rem;
+  }
+</style>
+<main>
+  <h1>SideView Demo Page</h1>
+  <p>Change the counter or type a note to see the same page state in the live previews.</p>
+  <button type="button" id="counter">Count: 0</button>
+  <p><label>Page note <input type="text" placeholder="Type something"></label></p>
+  <div class="track" aria-hidden="true"><div class="marker"></div></div>
+  <section>
+    <h2 id="scroll-target">Scroll position</h2>
+    <p>Open and close the shell menu here to check that the page stays in place.</p>
+    <p><a href="#scroll-target">Jump to this section</a></p>
+  </section>
+</main>
+<script>
+  const counter = document.getElementById("counter");
+  let count = 0;
+  counter.addEventListener("click", () => { counter.textContent = `Count: ${++count}`; });
+</script>
+</html>

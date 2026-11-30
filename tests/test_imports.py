@@ -13,13 +13,13 @@ def test_public_imports():
 def test_zoom_factor_validation():
     import pytest
 
-    from sideview import NativeWebView
+    from sideview._controller import BrowserController
 
-    assert NativeWebView._validated_zoom_factor(1.25) == 1.25
+    assert BrowserController._validated_zoom_factor(1.25) == 1.25
     with pytest.raises(ValueError):
-        NativeWebView._validated_zoom_factor(0.1)
+        BrowserController._validated_zoom_factor(0.1)
     with pytest.raises(ValueError):
-        NativeWebView._validated_zoom_factor(float("nan"))
+        BrowserController._validated_zoom_factor(float("nan"))
 
 
 def test_platform_library_resolution(monkeypatch, tmp_path):
@@ -78,9 +78,8 @@ def test_editable_install_library_resolution(monkeypatch, tmp_path):
     assert backend._resolve_library() == library
 
 
-def test_dispose_is_terminal_and_idempotent(monkeypatch):
+def test_dispose_is_terminal_and_idempotent(app, monkeypatch):
     import pytest
-    from PySide6 import QtWidgets
 
     import sideview.widget as widget_module
 
@@ -95,12 +94,10 @@ def test_dispose_is_terminal_and_idempotent(monkeypatch):
         def destroy(self, handle):
             calls.append(("destroy", handle))
 
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setattr(widget_module, "NativeBackend", FakeBackend)
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     view = widget_module.NativeWebView()
-    view._handle = 7
-    view._created = True
+    view._browser._lifetime.handle = 7
+    view._browser._created = True
 
     view.dispose()
     view.dispose()
@@ -111,7 +108,7 @@ def test_dispose_is_terminal_and_idempotent(monkeypatch):
     app.processEvents()
 
 
-def test_parent_destruction_disposes_native_handle(monkeypatch):
+def test_parent_destruction_disposes_native_handle(app, monkeypatch):
     import shiboken6
     from PySide6 import QtWidgets
 
@@ -128,13 +125,11 @@ def test_parent_destruction_disposes_native_handle(monkeypatch):
         def destroy(self, handle):
             destroyed_handles.append(handle)
 
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setattr(widget_module, "NativeBackend", FakeBackend)
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     parent = QtWidgets.QWidget()
     view = widget_module.NativeWebView(parent)
-    view._handle = 11
-    view._created = True
+    view._browser._lifetime.handle = 11
+    view._browser._created = True
 
     shiboken6.delete(parent)
 
@@ -142,14 +137,12 @@ def test_parent_destruction_disposes_native_handle(monkeypatch):
     app.processEvents()
 
 
-def test_destroy_foreign_window_tolerates_qt_owned_container_teardown(monkeypatch):
+def test_destroy_foreign_window_tolerates_qt_owned_container_teardown(app):
     import shiboken6
     from PySide6 import QtWidgets
 
     import sideview.widget as widget_module
 
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     container = QtWidgets.QWidget()
     shiboken6.delete(container)
 
@@ -174,9 +167,7 @@ def test_linux_backend_handles_native_zoom_inputs():
     assert "webkit_web_view_set_zoom_level(host->webview" in source
 
 
-def test_native_zoom_request_is_observable_and_applied(monkeypatch):
-    from PySide6 import QtWidgets
-
+def test_native_zoom_request_is_observable_and_applied(app, monkeypatch):
     import sideview.widget as widget_module
 
     applied: list[float] = []
@@ -208,17 +199,15 @@ def test_native_zoom_request_is_observable_and_applied(monkeypatch):
         def destroy(self, _handle):
             return None
 
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setattr(widget_module, "NativeBackend", FakeBackend)
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     view = widget_module.NativeWebView()
-    view._handle = 7
-    view._created = True
-    view._native_ready = True
+    view._browser._lifetime.handle = 7
+    view._browser._created = True
+    view._browser._native_ready = True
     requested: list[tuple[float, float]] = []
     view.zoomFactorRequested.connect(lambda factor: requested.append((factor, view.zoom_factor())))
 
-    view._emit_native_event(FakeBackend.EVENT_ZOOM_FACTOR_REQUESTED, "1.25")
+    view._browser._emit_native_event(FakeBackend.EVENT_ZOOM_FACTOR_REQUESTED, "1.25")
 
     assert requested == [(1.25, 1.25)]
     assert applied == [1.25]
@@ -227,7 +216,7 @@ def test_native_zoom_request_is_observable_and_applied(monkeypatch):
     app.processEvents()
 
 
-def test_native_surface_visibility_does_not_dispose_backend(monkeypatch):
+def test_native_surface_visibility_does_not_dispose_backend(app, monkeypatch):
     from PySide6 import QtWidgets
 
     import sideview.widget as widget_module
@@ -235,9 +224,7 @@ def test_native_surface_visibility_does_not_dispose_backend(monkeypatch):
     class FakeBackend:
         uses_foreign_window = False
 
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setattr(widget_module, "NativeBackend", FakeBackend)
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     view = widget_module.NativeWebView()
     container = QtWidgets.QWidget(view)
     container.show()
@@ -245,10 +232,59 @@ def test_native_surface_visibility_does_not_dispose_backend(monkeypatch):
 
     view.set_native_surface_visible(False)
     assert container.isHidden()
-    assert not view._disposed
+    assert not view._browser.disposed
 
     view.set_native_surface_visible(True)
     assert not container.isHidden()
-    assert not view._disposed
+    assert not view._browser.disposed
     view.dispose()
     app.processEvents()
+
+
+def test_install_context_menu_uses_widget_subclass_hooks(app, monkeypatch):
+    import sideview.widget as widget_module
+
+    class View(widget_module.NativeWebView):
+        def set_default_context_menu_enabled(self, enabled):
+            calls.append(("menu", enabled))
+
+        def install_script_bridge(self):
+            calls.append(("bridge",))
+            super().install_script_bridge()
+
+        def add_document_script(self, script):
+            calls.append(("document", script))
+
+    calls = []
+    monkeypatch.setattr(widget_module, "NativeBackend", object)
+    view = View()
+    try:
+        view.install_context_menu_bridge()
+        assert [kind for kind, *_ in calls] == ["menu", "bridge", "document", "document"]
+        assert calls[0] == ("menu", False)
+        assert "postMessage" in calls[2][1]
+        assert "contextmenu" in calls[3][1]
+    finally:
+        view.dispose()
+        app.processEvents()
+
+
+def test_widget_subclass_can_read_applied_zoom_while_native_view_is_pending(app, monkeypatch):
+    import sideview.widget as widget_module
+
+    class View(widget_module.NativeWebView):
+        def __init__(self):
+            super().__init__()
+            self.set_zoom_factor(1.25)
+
+        def set_zoom_factor(self, factor):
+            super().set_zoom_factor(factor)
+            self.shared_zoom_factor = self._zoom_factor
+
+    monkeypatch.setattr(widget_module, "NativeBackend", object)
+    view = View()
+    try:
+        assert view.shared_zoom_factor == view.zoom_factor() == 1.25
+    finally:
+        view.dispose()
+        app.processEvents()

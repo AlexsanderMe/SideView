@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore
 
 
 class _FakeBackend:
@@ -22,21 +22,19 @@ class _FakeBackend:
         pass
 
 
-def _created_view(monkeypatch) -> tuple[QtWidgets.QApplication, object, _FakeBackend]:
+def _created_view(monkeypatch):
     import sideview.widget as widget_module
 
     backend = _FakeBackend()
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setattr(widget_module, "NativeBackend", lambda: backend)
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     view = widget_module.NativeWebView()
-    view._handle = 17
-    view._created = True
-    return app, view, backend
+    view._browser._lifetime.handle = 17
+    view._browser._created = True
+    return view, backend
 
 
-def test_resize_synchronizes_native_bounds(monkeypatch):
-    app, view, backend = _created_view(monkeypatch)
+def test_resize_synchronizes_native_bounds(app, monkeypatch):
+    view, backend = _created_view(monkeypatch)
     view.show()
     app.processEvents()
     backend.resizes.clear()
@@ -48,13 +46,13 @@ def test_resize_synchronizes_native_bounds(monkeypatch):
     view.dispose()
 
 
-def test_device_pixel_ratio_change_schedules_native_bounds_sync(monkeypatch):
+def test_device_pixel_ratio_change_schedules_native_bounds_sync(app, monkeypatch):
     import sideview.widget as widget_module
 
     if widget_module._DEVICE_PIXEL_RATIO_CHANGE is None:
         return
 
-    app, view, backend = _created_view(monkeypatch)
+    view, backend = _created_view(monkeypatch)
     view.resize(800, 450)
     app.processEvents()
     backend.resizes.clear()
