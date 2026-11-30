@@ -132,4 +132,17 @@ jobs:
           QT_SCALE_FACTOR: '1.5'
         run: |
           (Get-CimInstance Win32_OperatingSystem).Caption
+          Get-Process -Id $PID | Select-Object ProcessName, SessionId
+          $runtime = "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application"
+          if (Test-Path -LiteralPath $runtime) {
+            Get-ChildItem -LiteralPath $runtime -Directory | Select-Object -ExpandProperty Name
+          }
           python -u "$env:GITHUB_WORKSPACE/scripts/validate_quick.py"
+      - name: Compare the installed Widgets native host
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        env:
+          QT_QPA_PLATFORM: windows
+          QT_SCALE_FACTOR: '1.5'
+        run: python -u "$env:GITHUB_WORKSPACE/scripts/validate_windows_native_bounds.py"

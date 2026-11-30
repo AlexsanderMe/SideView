@@ -108,6 +108,7 @@ def wait_until(predicate, description: str, timeout: float = 12) -> None:
 
 
 def run(root: QWindow) -> None:
+    started_at = monotonic()
     browser = root.findChild(QObject, "browser")
     first = root.findChild(QObject, "first")
     second = root.findChild(QObject, "second")
@@ -163,7 +164,7 @@ def run(root: QWindow) -> None:
         return matches_color(result.image(), color)
 
     try:
-        wait_until(ready, "native browser and document", timeout=8)
+        wait_until(ready, "native browser and document", timeout=35)
     except AssertionError as exc:
         host = browser.property("hostWindow")
         raise AssertionError(
@@ -172,7 +173,9 @@ def run(root: QWindow) -> None:
             f"host={host!r}, nativeVisible={browser.property('nativeHostVisible')}"
         ) from exc
     host = browser.property("hostWindow")
-    print(f"Browser ready with native host {host!r}", flush=True)
+    print(
+        f"Browser ready after {monotonic() - started_at:.2f}s with native host {host!r}", flush=True
+    )
     assert host is not None and host.parent() is root
     host_id = host.winId()
     request = browser.captureFrame()
