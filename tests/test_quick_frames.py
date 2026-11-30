@@ -6,7 +6,7 @@ from time import monotonic
 
 import pytest
 import shiboken6
-from PySide6 import QtCore, QtGui, QtQuick, QtTest
+from PySide6 import QtCore, QtGui, QtQuick
 
 from sideview.quick import _frames
 from sideview.quick._frames import FrameItem, FrameProducer
@@ -43,9 +43,12 @@ class _Controller(QtCore.QObject):
 
 
 def _wait_for(condition: Callable[[], bool]) -> None:
+    # Let the Qt event loop dispatch the queued result while the Python worker runs.
     deadline = monotonic() + 3
+    loop = QtCore.QEventLoop()
     while not condition() and monotonic() < deadline:
-        QtTest.QTest.qWait(1)
+        QtCore.QTimer.singleShot(15, loop.quit)
+        loop.exec()
     assert condition()
 
 
