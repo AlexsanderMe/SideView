@@ -1,0 +1,36 @@
+name: Diagnose Quick frame decode
+
+on:
+  push:
+    branches: [diag/quick-frame-decode-20261130]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 9
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [release-suite, trace-lifecycle]
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install 'PySide6==6.12.0' 'pytest==9.2.0'
+      - if: matrix.scenario == 'release-suite'
+        run: |
+          for attempt in {1..20}; do
+            echo "Suite attempt $attempt"
+            python -m pytest
+          done
+      - if: matrix.scenario == 'trace-lifecycle'
+        run: PYTHONPATH=src python -u scripts/diagnose_frame_decode.py
