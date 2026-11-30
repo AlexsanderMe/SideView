@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "sideview"
 version = "0.4.1"
-description = "A lightweight native webview widget for PySide6."
+description = "A lightweight native webview for PySide6 with Qt Widgets and Qt Quick/QML support."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -37,10 +37,12 @@ Issues = "https://github.com/AlexsanderMe/SideView/issues"
 Changelog = "https://github.com/AlexsanderMe/SideView/blob/master/CHANGELOG.md"
 
 [project.optional-dependencies]
+quick = ["PySide6>=6.8"]
 dev = [
     "build>=1.3,<2",
     "pytest>=8,<10",
     "ruff>=0.12,<1",
+    "tomli>=1.1; python_version < '3.11'",
     "twine>=6,<8",
 ]
 
@@ -59,6 +61,13 @@ sdist.include = [
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
+    "docs/quick/README.md",
+    "examples/quick/Browser.qml",
+    "examples/quick/Projections.qml",
+    "examples/quick/Shell.qml",
+    "examples/quick/page.html",
+    "examples/quick/run.py",
+    "examples/simple_browser.py",
     "native/CMakeLists.txt",
     "native/linux/webview_host.cpp",
     "native/macos/webview_host.mm",
@@ -66,14 +75,23 @@ sdist.include = [
     "native/win32/webview_host.cpp",
     "release-please-config.json",
     "scripts/benchmark_frame_stream.py",
+    "scripts/benchmark_quick.py",
+    "scripts/benchmark_workload.py",
     "scripts/build_linux.sh",
     "scripts/build_windows.ps1",
     "scripts/validate_distribution.py",
+    "scripts/validate_quick.py",
     "scripts/validate_windows_native_bounds.py",
     "scripts/validate_pull_request_title.py",
     "src/sideview/__init__.py",
     "src/sideview/_backend.py",
+    "src/sideview/_controller.py",
     "src/sideview/py.typed",
+    "src/sideview/quick/SideView.qml",
+    "src/sideview/quick/__init__.py",
+    "src/sideview/quick/_browser.py",
+    "src/sideview/quick/_frames.py",
+    "src/sideview/quick/_projection.py",
     "src/sideview/widget.py",
 ]
 sdist.exclude = [
@@ -83,9 +101,13 @@ sdist.exclude = [
     ".gitattributes",
     ".gitignore",
     ".release-please-manifest.json",
-    "src/sideview/*.dll",
-    "src/sideview/*.dylib",
-    "src/sideview/*.so",
+    # scikit-build-core also applies these to source files copied into wheels.
+    # CMake's installed native library is staged separately.
+    "*.dll",
+    "*.dylib",
+    "*.pyd",
+    "*.so",
+    "*.so.*",
 ]
 
 [tool.pytest.ini_options]

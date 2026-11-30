@@ -23,11 +23,27 @@ typedef enum nwv_event_type {
     NWV_EVENT_NEW_WINDOW_REQUESTED = 7,
     NWV_EVENT_SCRIPT_MESSAGE = 8,
     NWV_EVENT_ZOOM_FACTOR_CHANGED = 9,
-    NWV_EVENT_ZOOM_FACTOR_REQUESTED = 10
+    NWV_EVENT_ZOOM_FACTOR_REQUESTED = 10,
+    NWV_EVENT_URL_CHANGED = 11,
+    NWV_EVENT_HISTORY_CHANGED = 12,
+    NWV_EVENT_LOAD_PROGRESS = 13,
+    NWV_EVENT_INIT_FAILED = 14,
+    NWV_EVENT_MOVE_FOCUS_REQUESTED = 15
 } nwv_event_type;
 
+/* Event text is UTF-16 on Windows and UTF-8 elsewhere. URL_CHANGED carries the
+ * current URL; HISTORY_CHANGED has empty text (query can_go_back/forward).
+ * LOAD_PROGRESS carries a decimal integer from 0 to 100, when available.
+ * INIT_FAILED carries the error and MOVE_FOCUS_REQUESTED carries "next" or "previous". */
 typedef void (*nwv_event_callback)(void *user_data, int event_type, const void *message);
 typedef int (*nwv_policy_callback)(void *user_data, int event_type, const void *message);
+typedef void (*nwv_quick_js_callback)(void *user_data, int request_id, int success, const void *result_or_error);
+
+typedef enum nwv_quick_focus_reason {
+    NWV_QUICK_FOCUS_PROGRAMMATIC = 0,
+    NWV_QUICK_FOCUS_NEXT = 1,
+    NWV_QUICK_FOCUS_PREVIOUS = 2
+} nwv_quick_focus_reason;
 typedef void (*nwv_capture_callback)(
     void *user_data,
     int request_id,
@@ -55,7 +71,9 @@ typedef struct nwv_cookie {
     int same_site;
 } nwv_cookie;
 
-/* All functions must be called from the UI thread that calls nwv_create. */
+/* All functions must be called from the UI thread that creates the handle.
+ * Callbacks can run during a native call. Copy borrowed payloads before
+ * returning, and queue work that would run a nested event loop. */
 NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options);
 NWV_EXPORT uintptr_t nwv_get_native_view(void *handle);
 NWV_EXPORT void nwv_destroy(void *handle);
@@ -82,6 +100,22 @@ NWV_EXPORT int nwv_can_go_back(void *handle);
 NWV_EXPORT int nwv_can_go_forward(void *handle);
 NWV_EXPORT int nwv_set_zoom_factor(void *handle, double factor);
 NWV_EXPORT double nwv_get_zoom_factor(void *handle);
+
+#if defined(__linux__)
+/* Returns a handle with a realized, unmapped X11 window. Reparent the XID
+ * from nwv_get_native_view before showing it with nwv_quick_set_visible. */
+NWV_EXPORT void *nwv_quick_create(const nwv_options *options);
+#endif
+
+/* Quick JS completion runs on the UI thread: JSON on success, a diagnostic on
+ * failure. Text is borrowed for the duration of the callback. Return 0 means
+ * the operation was not accepted and no callback follows. Destroy cancels
+ * delivery. */
+NWV_EXPORT int nwv_quick_eval_js(void *handle, int request_id, const void *script, nwv_quick_js_callback callback, void *user_data);
+NWV_EXPORT int nwv_quick_stop(void *handle);
+NWV_EXPORT void nwv_quick_set_visible(void *handle, int visible);
+NWV_EXPORT void nwv_quick_parent_moved(void *handle);
+NWV_EXPORT int nwv_quick_focus(void *handle, int reason);
 
 #ifdef __cplusplus
 }

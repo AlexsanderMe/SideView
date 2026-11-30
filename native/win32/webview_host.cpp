@@ -11,6 +11,7 @@
 #include <cwchar>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::Callback;
@@ -18,13 +19,42 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
+class StaApartment {
+public:
+    StaApartment() : result_(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) {}
+
+    ~StaApartment() {
+        if (initialized()) {
+            CoUninitialize();
+        }
+    }
+
+    StaApartment(const StaApartment &) = delete;
+    StaApartment &operator=(const StaApartment &) = delete;
+
+    bool initialized() const {
+        return SUCCEEDED(result_);
+    }
+
+private:
+    HRESULT result_;
+};
+
+enum class ScreencastState { stopped, starting, running, stopping };
+
 struct Host {
+    // Only the handle and active UI-thread calls own Host. Pending COM
+    // callbacks hold weak references, so releasing them cannot uninitialize COM.
+    StaApartment apartment;
     HWND parent = nullptr;
     HWND hwnd = nullptr;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
     ComPtr<ICoreWebView2_2> webview2;
     ComPtr<ICoreWebView2_4> webview4;
+#if defined(__ICoreWebView2_21_INTERFACE_DEFINED__)
+    ComPtr<ICoreWebView2_21> webview21;
+#endif
     ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> frame_stream_receiver;
     nwv_event_callback callback = nullptr;
     void *callback_user_data = nullptr;
@@ -39,8 +69,16 @@ struct Host {
     EventRegistrationToken new_window_requested_token {};
     EventRegistrationToken web_message_received_token {};
     EventRegistrationToken zoom_factor_changed_token {};
+    EventRegistrationToken source_changed_token {};
+    EventRegistrationToken history_changed_token {};
+    EventRegistrationToken move_focus_requested_token {};
     EventRegistrationToken frame_stream_token {};
-    bool frame_stream_active = false;
+    std::wstring requested_screencast;
+    uint64_t frame_stream_generation = 0;
+    uint64_t screencast_command_id = 0;
+    ScreencastState screencast_state = ScreencastState::stopped;
+    bool visible = true;
+    bool init_failed = false;
     bool destroyed = false;
 };
 
@@ -60,6 +98,24 @@ const wchar_t *as_wide_or_empty(const void *value) {
 void emit_event(Host *host, int event_type, const wchar_t *message = L"") {
     if (host && !host->destroyed && host->callback) {
         host->callback(host->callback_user_data, event_type, message);
+    }
+}
+
+void emit_init_failure(Host *host, const wchar_t *message) {
+    if (host->init_failed) {
+        return;
+    }
+    host->init_failed = true;
+    emit_event(host, NWV_EVENT_NAVIGATION_FAILED, message);
+    emit_event(host, NWV_EVENT_INIT_FAILED, message);
+}
+
+void sync_visibility(Host *host) {
+    if (host->controller) {
+        host->controller->put_IsVisible(host->visible ? TRUE : FALSE);
+    }
+    if (!host->destroyed && host->hwnd) {
+        ShowWindow(host->hwnd, host->visible ? SW_SHOWNA : SW_HIDE);
     }
 }
 
@@ -272,8 +328,13 @@ std::wstring make_screencast_params(int quality, int max_width, int max_height, 
     return params;
 }
 
-void acknowledge_screencast_frame(const std::shared_ptr<Host> &host, int session_id) {
-    if (!host || host->destroyed || !host->webview || session_id < 0) {
+bool is_current_frame_stream(const Host *host, uint64_t generation) {
+    return host && !host->destroyed && host->frame_stream_receiver
+        && host->frame_stream_generation == generation;
+}
+
+void acknowledge_screencast_frame(Host *host, uint64_t generation, int session_id) {
+    if (!is_current_frame_stream(host, generation) || !host->webview || session_id < 0) {
         return;
     }
     std::wstring params = L"{\"sessionId\":";
@@ -282,19 +343,199 @@ void acknowledge_screencast_frame(const std::shared_ptr<Host> &host, int session
     host->webview->CallDevToolsProtocolMethod(L"Page.screencastFrameAck", params.c_str(), nullptr);
 }
 
-void stop_frame_stream(Host *host) {
-    if (!host || host->destroyed || !host->webview) {
+void detach_frame_stream_receiver(Host *host) {
+    auto receiver = std::move(host->frame_stream_receiver);
+    const auto token = std::exchange(host->frame_stream_token, EventRegistrationToken {});
+    if (receiver) {
+        receiver->remove_DevToolsProtocolEventReceived(token);
+    }
+}
+
+void clear_frame_stream_request(Host *host) {
+    if (!host->requested_screencast.empty()) {
+        host->requested_screencast.clear();
+        ++host->frame_stream_generation;
+    }
+    detach_frame_stream_receiver(host);
+}
+
+bool attach_frame_stream_receiver(const std::shared_ptr<Host> &host, uint64_t generation) {
+    auto webview = host->webview;
+    ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
+    HRESULT hr = webview->GetDevToolsProtocolEventReceiver(L"Page.screencastFrame", &receiver);
+    if (FAILED(hr) || !receiver) {
+        return false;
+    }
+
+    EventRegistrationToken token {};
+    hr = receiver->add_DevToolsProtocolEventReceived(
+        Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+            [weak_host = std::weak_ptr<Host>(host), generation](
+                ICoreWebView2 *, ICoreWebView2DevToolsProtocolEventReceivedEventArgs *args
+            ) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!args || !is_current_frame_stream(host.get(), generation)) {
+                    return S_OK;
+                }
+
+                LPWSTR json = nullptr;
+                if (FAILED(args->get_ParameterObjectAsJson(&json)) || !json) {
+                    return S_OK;
+                }
+
+                std::wstring payload = json;
+                CoTaskMemFree(json);
+
+                const int session_id = json_int_value(payload, L"sessionId", -1);
+                acknowledge_screencast_frame(host.get(), generation, session_id);
+                if (!is_current_frame_stream(host.get(), generation)) {
+                    return S_OK;
+                }
+
+                const std::wstring data64 = json_string_value(payload, L"data");
+                if (data64.empty()) {
+                    return S_OK;
+                }
+
+                std::vector<uint8_t> jpeg;
+                if (!base64_decode(data64, jpeg) || jpeg.empty()) {
+                    emit_capture(host.get(), 0, false, {}, L"Failed to decode screencast frame.");
+                    return S_OK;
+                }
+
+                emit_capture(host.get(), 0, true, jpeg);
+                return S_OK;
+            }
+        ).Get(),
+        &token
+    );
+    if (FAILED(hr)) {
+        return false;
+    }
+    if (host->destroyed || host->frame_stream_generation != generation) {
+        receiver->remove_DevToolsProtocolEventReceived(token);
+        return false;
+    }
+
+    host->frame_stream_receiver = std::move(receiver);
+    host->frame_stream_token = token;
+    return true;
+}
+
+void fail_frame_stream(Host *host, const wchar_t *message) {
+    clear_frame_stream_request(host);
+    if (message) {
+        emit_capture(host, 0, false, {}, message);
+    }
+}
+
+bool update_frame_stream(const std::shared_ptr<Host> &host, bool report_start_failure);
+
+bool is_current_screencast_command(const Host *host, uint64_t id, ScreencastState state) {
+    return host && !host->destroyed && host->screencast_command_id == id
+        && host->screencast_state == state;
+}
+
+bool start_screencast(const std::shared_ptr<Host> &host, bool report_failure) {
+    static constexpr wchar_t error[] = L"Failed to start the WebView2 screencast.";
+    const auto generation = host->frame_stream_generation;
+    const auto command_id = ++host->screencast_command_id;
+    const auto params = host->requested_screencast;
+    auto webview = host->webview;
+    host->screencast_state = ScreencastState::starting;
+    if (attach_frame_stream_receiver(host, generation)) {
+        const HRESULT hr = webview->CallDevToolsProtocolMethod(
+            L"Page.startScreencast",
+            params.c_str(),
+            Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+                [weak_host = std::weak_ptr<Host>(host), generation, command_id](
+                    HRESULT status, LPCWSTR
+                ) -> HRESULT {
+                    auto host = weak_host.lock();
+                    if (!is_current_screencast_command(host.get(), command_id, ScreencastState::starting)) {
+                        return S_OK;
+                    }
+                    // After dispatch, a failed reply also requires a stop before retrying.
+                    host->screencast_state = ScreencastState::running;
+                    if (FAILED(status) && host->frame_stream_generation == generation) {
+                        fail_frame_stream(host.get(), error);
+                    } else {
+                        update_frame_stream(host, true);
+                    }
+                    return S_OK;
+                }
+            ).Get()
+        );
+        if (SUCCEEDED(hr)) {
+            return true;
+        }
+    }
+
+    if (!is_current_screencast_command(host.get(), command_id, ScreencastState::starting)) {
+        return false;
+    }
+    host->screencast_state = ScreencastState::stopped;
+    if (host->frame_stream_generation != generation) {
+        return update_frame_stream(host, true);
+    }
+    fail_frame_stream(host.get(), report_failure ? error : nullptr);
+    return false;
+}
+
+void complete_screencast_stop(const std::shared_ptr<Host> &host, uint64_t command_id, HRESULT status) {
+    if (!is_current_screencast_command(host.get(), command_id, ScreencastState::stopping)) {
         return;
     }
-    if (host->frame_stream_active) {
-        host->webview->CallDevToolsProtocolMethod(L"Page.stopScreencast", L"{}", nullptr);
+    if (FAILED(status)) {
+        // The browser may still be streaming. Require another stop on retry.
+        host->screencast_state = ScreencastState::running;
+        fail_frame_stream(host.get(), L"Failed to stop the WebView2 screencast.");
+        return;
     }
-    if (host->frame_stream_receiver) {
-        host->frame_stream_receiver->remove_DevToolsProtocolEventReceived(host->frame_stream_token);
-        host->frame_stream_receiver.Reset();
+    host->screencast_state = ScreencastState::stopped;
+    update_frame_stream(host, true);
+}
+
+void stop_screencast(const std::shared_ptr<Host> &host) {
+    auto webview = host->webview;
+    const auto command_id = ++host->screencast_command_id;
+    host->screencast_state = ScreencastState::stopping;
+    const HRESULT hr = webview->CallDevToolsProtocolMethod(
+        L"Page.stopScreencast",
+        L"{}",
+        Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [weak_host = std::weak_ptr<Host>(host), command_id](HRESULT status, LPCWSTR) -> HRESULT {
+                if (auto host = weak_host.lock()) {
+                    complete_screencast_stop(host, command_id, status);
+                }
+                return S_OK;
+            }
+        ).Get()
+    );
+    if (FAILED(hr)) {
+        complete_screencast_stop(host, command_id, hr);
     }
-    host->frame_stream_active = false;
-    host->frame_stream_token = {};
+}
+
+bool update_frame_stream(const std::shared_ptr<Host> &host, bool report_start_failure) {
+    if (host->destroyed || !host->webview) {
+        return false;
+    }
+    // WebView2 dispatches CDP calls in order, but can process them out of
+    // order. Run at most one start/stop command and reconcile on completion.
+    switch (host->screencast_state) {
+    case ScreencastState::stopped:
+        return host->requested_screencast.empty() || start_screencast(host, report_start_failure);
+    case ScreencastState::running:
+        if (!host->frame_stream_receiver) {
+            stop_screencast(host);
+        }
+        break;
+    case ScreencastState::starting:
+    case ScreencastState::stopping:
+        break;
+    }
+    return true;
 }
 
 bool encode_crop_png(
@@ -448,11 +689,58 @@ bool encode_crop_png(
 }
 
 void attach_events(const std::shared_ptr<Host> &host) {
+    const std::weak_ptr<Host> weak_host = host;
+    host->controller->add_MoveFocusRequested(
+        Callback<ICoreWebView2MoveFocusRequestedEventHandler>(
+            [weak_host](ICoreWebView2Controller *, ICoreWebView2MoveFocusRequestedEventArgs *args) -> HRESULT {
+                auto host = weak_host.lock();
+                COREWEBVIEW2_MOVE_FOCUS_REASON reason {};
+                if (!host || host->destroyed || FAILED(args->get_Reason(&reason))) {
+                    return S_OK;
+                }
+                if (reason == COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT) {
+                    emit_event(host.get(), NWV_EVENT_MOVE_FOCUS_REQUESTED, L"next");
+                } else if (reason == COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS) {
+                    emit_event(host.get(), NWV_EVENT_MOVE_FOCUS_REQUESTED, L"previous");
+                }
+                return S_OK;
+            }
+        ).Get(),
+        &host->move_focus_requested_token
+    );
+
+    host->webview->add_SourceChanged(
+        Callback<ICoreWebView2SourceChangedEventHandler>(
+            [weak_host](ICoreWebView2 *sender, ICoreWebView2SourceChangedEventArgs *) -> HRESULT {
+                auto host = weak_host.lock();
+                LPWSTR uri = nullptr;
+                if (host && !host->destroyed && SUCCEEDED(sender->get_Source(&uri)) && uri) {
+                    emit_event(host.get(), NWV_EVENT_URL_CHANGED, uri);
+                    CoTaskMemFree(uri);
+                }
+                return S_OK;
+            }
+        ).Get(),
+        &host->source_changed_token
+    );
+
+    host->webview->add_HistoryChanged(
+        Callback<ICoreWebView2HistoryChangedEventHandler>(
+            [weak_host](ICoreWebView2 *, IUnknown *) -> HRESULT {
+                auto host = weak_host.lock();
+                emit_event(host.get(), NWV_EVENT_HISTORY_CHANGED);
+                return S_OK;
+            }
+        ).Get(),
+        &host->history_changed_token
+    );
+
     host->controller->add_ZoomFactorChanged(
         Callback<ICoreWebView2ZoomFactorChangedEventHandler>(
-            [host](ICoreWebView2Controller *sender, IUnknown *) -> HRESULT {
+            [weak_host](ICoreWebView2Controller *sender, IUnknown *) -> HRESULT {
+                auto host = weak_host.lock();
                 double factor = 1.0;
-                if (SUCCEEDED(sender->get_ZoomFactor(&factor))) {
+                if (host && !host->destroyed && SUCCEEDED(sender->get_ZoomFactor(&factor))) {
                     emit_zoom_factor_changed(host.get(), factor);
                 }
                 return S_OK;
@@ -463,7 +751,11 @@ void attach_events(const std::shared_ptr<Host> &host) {
 
     host->webview->add_NavigationStarting(
         Callback<ICoreWebView2NavigationStartingEventHandler>(
-            [host](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *args) -> HRESULT {
+            [weak_host](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *args) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!host || host->destroyed) {
+                    return S_OK;
+                }
                 LPWSTR uri = nullptr;
                 if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
                     emit_event(host.get(), NWV_EVENT_NAVIGATION_STARTED, uri);
@@ -479,7 +771,11 @@ void attach_events(const std::shared_ptr<Host> &host) {
 
     host->webview->add_NavigationCompleted(
         Callback<ICoreWebView2NavigationCompletedEventHandler>(
-            [host](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
+            [weak_host](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!host || host->destroyed) {
+                    return S_OK;
+                }
                 BOOL success = FALSE;
                 args->get_IsSuccess(&success);
                 emit_event(
@@ -494,9 +790,10 @@ void attach_events(const std::shared_ptr<Host> &host) {
 
     host->webview->add_DocumentTitleChanged(
         Callback<ICoreWebView2DocumentTitleChangedEventHandler>(
-            [host](ICoreWebView2 *sender, IUnknown *) -> HRESULT {
+            [weak_host](ICoreWebView2 *sender, IUnknown *) -> HRESULT {
+                auto host = weak_host.lock();
                 LPWSTR title = nullptr;
-                if (SUCCEEDED(sender->get_DocumentTitle(&title)) && title) {
+                if (host && !host->destroyed && SUCCEEDED(sender->get_DocumentTitle(&title)) && title) {
                     emit_event(host.get(), NWV_EVENT_TITLE_CHANGED, title);
                     CoTaskMemFree(title);
                 }
@@ -509,7 +806,11 @@ void attach_events(const std::shared_ptr<Host> &host) {
     if (SUCCEEDED(host->webview.As(&host->webview4)) && host->webview4) {
         host->webview4->add_DownloadStarting(
             Callback<ICoreWebView2DownloadStartingEventHandler>(
-                [host](ICoreWebView2 *, ICoreWebView2DownloadStartingEventArgs *args) -> HRESULT {
+                [weak_host](ICoreWebView2 *, ICoreWebView2DownloadStartingEventArgs *args) -> HRESULT {
+                    auto host = weak_host.lock();
+                    if (!host || host->destroyed) {
+                        return S_OK;
+                    }
                     ComPtr<ICoreWebView2DownloadOperation> operation;
                     std::wstring uri;
 
@@ -539,7 +840,11 @@ void attach_events(const std::shared_ptr<Host> &host) {
 
     host->webview->add_NewWindowRequested(
         Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-            [host](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *args) -> HRESULT {
+            [weak_host](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *args) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!host || host->destroyed) {
+                    return S_OK;
+                }
                 LPWSTR uri = nullptr;
                 if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
                     emit_event(host.get(), NWV_EVENT_NEW_WINDOW_REQUESTED, uri);
@@ -557,7 +862,11 @@ void attach_events(const std::shared_ptr<Host> &host) {
 
     host->webview->add_WebMessageReceived(
         Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-            [host](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT {
+            [weak_host](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!host || host->destroyed) {
+                    return S_OK;
+                }
                 LPWSTR message = nullptr;
                 if (SUCCEEDED(args->TryGetWebMessageAsString(&message)) && message) {
                     emit_event(host.get(), NWV_EVENT_SCRIPT_MESSAGE, message);
@@ -582,9 +891,10 @@ extern "C" {
 
 NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
     auto host = std::make_shared<Host>();
+    if (!host->apartment.initialized()) {
+        return nullptr;
+    }
     host->parent = static_cast<HWND>(parent_view);
-
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     host->hwnd = CreateWindowExW(
         0,
@@ -613,34 +923,54 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
         user_data_folder,
         nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [host](HRESULT result, ICoreWebView2Environment *environment) -> HRESULT {
-                if (host->destroyed) {
+            [weak_host = std::weak_ptr<Host>(host)](
+                HRESULT result, ICoreWebView2Environment *environment
+            ) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!host || host->destroyed) {
                     return S_OK;
                 }
                 if (FAILED(result) || !environment) {
-                    emit_event(host.get(), NWV_EVENT_NAVIGATION_FAILED, L"Failed to create WebView2 environment");
+                    emit_init_failure(host.get(), L"Failed to create WebView2 environment");
                     return result;
                 }
 
-                environment->CreateCoreWebView2Controller(
+                HRESULT start_result = environment->CreateCoreWebView2Controller(
                     host->hwnd,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [host](HRESULT controller_result, ICoreWebView2Controller *controller) -> HRESULT {
-                            if (host->destroyed) {
+                        [weak_host](HRESULT controller_result, ICoreWebView2Controller *controller) -> HRESULT {
+                            auto host = weak_host.lock();
+                            if (!host || host->destroyed) {
+                                if (controller) {
+                                    controller->Close();
+                                }
                                 return S_OK;
                             }
                             if (FAILED(controller_result) || !controller) {
-                                emit_event(host.get(), NWV_EVENT_NAVIGATION_FAILED, L"Failed to create WebView2 controller");
+                                if (controller) {
+                                    controller->Close();
+                                }
+                                emit_init_failure(host.get(), L"Failed to create WebView2 controller");
                                 return controller_result;
                             }
 
+                            ComPtr<ICoreWebView2> webview;
+                            const HRESULT webview_result = controller->get_CoreWebView2(&webview);
+                            if (FAILED(webview_result) || !webview) {
+                                controller->Close();
+                                emit_init_failure(host.get(), L"Failed to obtain WebView2 from its controller");
+                                return FAILED(webview_result) ? webview_result : E_FAIL;
+                            }
                             host->controller = controller;
-                            host->controller->get_CoreWebView2(&host->webview);
+                            host->webview = std::move(webview);
                             host->webview.As(&host->webview2);
+#if defined(__ICoreWebView2_21_INTERFACE_DEFINED__)
+                            host->webview.As(&host->webview21);
+#endif
+                            attach_events(host);
                             sync_bounds_to_parent(host.get());
-
-                            if (host->webview) {
-                                attach_events(host);
+                            if (!host->visible && !host->destroyed) {
+                                sync_visibility(host.get());
                             }
 
                             emit_event(host.get(), NWV_EVENT_READY);
@@ -648,6 +978,10 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
                         }
                     ).Get()
                 );
+                if (FAILED(start_result) && !host->destroyed) {
+                    emit_init_failure(host.get(), L"Failed to start creating the WebView2 controller");
+                    return start_result;
+                }
                 return S_OK;
             }
         ).Get()
@@ -676,12 +1010,17 @@ NWV_EXPORT void nwv_destroy(void *handle) {
     }
     auto host = host_handle->host;
 
-    if (host->webview) {
-        stop_frame_stream(host.get());
+    if (host->destroyed) {
+        return;
     }
-
     host->destroyed = true;
+    host->callback = nullptr;
+    host->policy_callback = nullptr;
+    host->capture_callback = nullptr;
+    clear_frame_stream_request(host.get());
     if (host->webview) {
+        host->webview->remove_SourceChanged(host->source_changed_token);
+        host->webview->remove_HistoryChanged(host->history_changed_token);
         host->webview->remove_NavigationStarting(host->navigation_starting_token);
         host->webview->remove_NavigationCompleted(host->navigation_completed_token);
         host->webview->remove_DocumentTitleChanged(host->title_changed_token);
@@ -693,6 +1032,7 @@ NWV_EXPORT void nwv_destroy(void *handle) {
     }
 
     if (host->controller) {
+        host->controller->remove_MoveFocusRequested(host->move_focus_requested_token);
         host->controller->remove_ZoomFactorChanged(host->zoom_factor_changed_token);
         host->controller->Close();
         host->controller.Reset();
@@ -701,9 +1041,13 @@ NWV_EXPORT void nwv_destroy(void *handle) {
     host->webview.Reset();
     host->webview2.Reset();
     host->webview4.Reset();
+#if defined(__ICoreWebView2_21_INTERFACE_DEFINED__)
+    host->webview21.Reset();
+#endif
 
     if (host->hwnd) {
         DestroyWindow(host->hwnd);
+        host->hwnd = nullptr;
     }
 
     delete host_handle;
@@ -797,6 +1141,118 @@ NWV_EXPORT int nwv_eval_js(void *handle, const void *script) {
     return SUCCEEDED(host_handle->host->webview->ExecuteScript(as_wide(script), nullptr)) ? 1 : 0;
 }
 
+NWV_EXPORT int nwv_quick_eval_js(
+    void *handle,
+    int request_id,
+    const void *script,
+    nwv_quick_js_callback callback,
+    void *user_data
+) {
+#if defined(__ICoreWebView2_21_INTERFACE_DEFINED__)
+    auto *host_handle = static_cast<HostHandle *>(handle);
+    if (!host_handle || !script || !callback) {
+        return 0;
+    }
+    auto host = host_handle->host;
+    if (host->destroyed || !host->webview21) {
+        return 0;
+    }
+
+    return SUCCEEDED(host->webview21->ExecuteScriptWithResult(
+        as_wide(script),
+        Callback<ICoreWebView2ExecuteScriptWithResultCompletedHandler>(
+            [weak_host = std::weak_ptr<Host>(host), request_id, callback, user_data](
+                HRESULT status,
+                ICoreWebView2ExecuteScriptResult *result
+            ) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!host || host->destroyed) {
+                    return S_OK;
+                }
+                BOOL success = FALSE;
+                if (FAILED(status) || !result || FAILED(result->get_Succeeded(&success))) {
+                    callback(user_data, request_id, 0, L"WebView2 script execution failed.");
+                    return S_OK;
+                }
+
+                LPWSTR text = nullptr;
+                if (success) {
+                    if (SUCCEEDED(result->get_ResultAsJson(&text)) && text) {
+                        callback(user_data, request_id, 1, text);
+                    } else {
+                        callback(user_data, request_id, 0, L"WebView2 returned no JSON result.");
+                    }
+                } else {
+                    ComPtr<ICoreWebView2ScriptException> exception;
+                    if (SUCCEEDED(result->get_Exception(&exception)) && exception) {
+                        exception->get_Message(&text);
+                    }
+                    callback(
+                        user_data, request_id, 0,
+                        text && *text ? text : L"JavaScript threw an exception."
+                    );
+                }
+                CoTaskMemFree(text);
+                return S_OK;
+            }
+        ).Get()
+    )) ? 1 : 0;
+#else
+    (void)handle;
+    (void)request_id;
+    (void)script;
+    (void)callback;
+    (void)user_data;
+    return 0;
+#endif
+}
+
+NWV_EXPORT int nwv_quick_stop(void *handle) {
+    auto *host_handle = static_cast<HostHandle *>(handle);
+    return host_handle && !host_handle->host->destroyed && host_handle->host->webview
+        && SUCCEEDED(host_handle->host->webview->Stop()) ? 1 : 0;
+}
+
+NWV_EXPORT void nwv_quick_set_visible(void *handle, int visible) {
+    auto *host_handle = static_cast<HostHandle *>(handle);
+    if (!host_handle) {
+        return;
+    }
+    auto host = host_handle->host;
+    if (!host->destroyed && host->visible != (visible != 0)) {
+        host->visible = visible != 0;
+        sync_visibility(host.get());
+    }
+}
+
+NWV_EXPORT void nwv_quick_parent_moved(void *handle) {
+    auto *host_handle = static_cast<HostHandle *>(handle);
+    if (!host_handle) {
+        return;
+    }
+    auto host = host_handle->host;
+    sync_bounds_to_parent(host.get());
+    if (!host->destroyed && host->controller) {
+        host->controller->NotifyParentWindowPositionChanged();
+    }
+}
+
+NWV_EXPORT int nwv_quick_focus(void *handle, int reason) {
+    auto *host_handle = static_cast<HostHandle *>(handle);
+    if (!host_handle || reason < NWV_QUICK_FOCUS_PROGRAMMATIC
+        || reason > NWV_QUICK_FOCUS_PREVIOUS) {
+        return 0;
+    }
+    auto host = host_handle->host;
+    if (host->destroyed || !host->controller || !host->visible || !IsWindowVisible(host->hwnd)) {
+        return 0;
+    }
+    auto controller = host->controller;
+    return SUCCEEDED(controller->MoveFocus(
+        static_cast<COREWEBVIEW2_MOVE_FOCUS_REASON>(reason)
+    )) ? 1 : 0;
+}
+
 NWV_EXPORT int nwv_add_document_script(void *handle, const void *script) {
     auto *host_handle = static_cast<HostHandle *>(handle);
     if (!host_handle || host_handle->host->destroyed || !host_handle->host->webview || !script) {
@@ -855,8 +1311,11 @@ NWV_EXPORT int nwv_capture_png(void *handle, int request_id, int x, int y, int w
         COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         stream.Get(),
         Callback<ICoreWebView2CapturePreviewCompletedHandler>(
-            [host, stream, request_id, x, y, width, height](HRESULT error_code) -> HRESULT {
-                if (host->destroyed) {
+            [weak_host = std::weak_ptr<Host>(host), stream, request_id, x, y, width, height](
+                HRESULT error_code
+            ) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!host || host->destroyed) {
                     return S_OK;
                 }
                 if (FAILED(error_code)) {
@@ -908,8 +1367,9 @@ NWV_EXPORT int nwv_capture_jpeg(void *handle, int request_id) {
         COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
         stream.Get(),
         Callback<ICoreWebView2CapturePreviewCompletedHandler>(
-            [host, stream, request_id](HRESULT error_code) -> HRESULT {
-                if (host->destroyed) {
+            [weak_host = std::weak_ptr<Host>(host), stream, request_id](HRESULT error_code) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!host || host->destroyed) {
                     return S_OK;
                 }
                 if (FAILED(error_code)) {
@@ -943,71 +1403,14 @@ NWV_EXPORT int nwv_start_frame_stream(void *handle, int quality, int max_width, 
     }
 
     auto host = host_handle->host;
-    if (host->frame_stream_active) {
+    auto params = make_screencast_params(quality, max_width, max_height, every_nth_frame);
+    if (host->requested_screencast == params) {
         return 1;
     }
-
-    ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
-    HRESULT hr = host->webview->GetDevToolsProtocolEventReceiver(L"Page.screencastFrame", &receiver);
-    if (FAILED(hr) || !receiver) {
-        return 0;
-    }
-
-    EventRegistrationToken token {};
-    hr = receiver->add_DevToolsProtocolEventReceived(
-        Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
-            [host](ICoreWebView2 *, ICoreWebView2DevToolsProtocolEventReceivedEventArgs *args) -> HRESULT {
-                if (!args || host->destroyed) {
-                    return S_OK;
-                }
-
-                LPWSTR json = nullptr;
-                if (FAILED(args->get_ParameterObjectAsJson(&json)) || !json) {
-                    return S_OK;
-                }
-
-                std::wstring payload = json;
-                CoTaskMemFree(json);
-
-                const int session_id = json_int_value(payload, L"sessionId", -1);
-                acknowledge_screencast_frame(host, session_id);
-
-                const std::wstring data64 = json_string_value(payload, L"data");
-                if (data64.empty()) {
-                    return S_OK;
-                }
-
-                std::vector<uint8_t> jpeg;
-                if (!base64_decode(data64, jpeg) || jpeg.empty()) {
-                    emit_capture(host.get(), 0, false, {}, L"Failed to decode screencast frame.");
-                    return S_OK;
-                }
-
-                emit_capture(host.get(), 0, true, jpeg);
-                return S_OK;
-            }
-        ).Get(),
-        &token
-    );
-    if (FAILED(hr)) {
-        return 0;
-    }
-
-    host->frame_stream_receiver = receiver;
-    host->frame_stream_token = token;
-    host->webview->CallDevToolsProtocolMethod(L"Page.enable", L"{}", nullptr);
-
-    const std::wstring params = make_screencast_params(quality, max_width, max_height, every_nth_frame);
-    hr = host->webview->CallDevToolsProtocolMethod(L"Page.startScreencast", params.c_str(), nullptr);
-    if (FAILED(hr)) {
-        receiver->remove_DevToolsProtocolEventReceived(token);
-        host->frame_stream_receiver.Reset();
-        host->frame_stream_token = {};
-        return 0;
-    }
-
-    host->frame_stream_active = true;
-    return 1;
+    host->requested_screencast = std::move(params);
+    ++host->frame_stream_generation;
+    detach_frame_stream_receiver(host.get());
+    return update_frame_stream(host, false) ? 1 : 0;
 }
 
 NWV_EXPORT int nwv_stop_frame_stream(void *handle) {
@@ -1016,7 +1419,9 @@ NWV_EXPORT int nwv_stop_frame_stream(void *handle) {
         return 0;
     }
 
-    stop_frame_stream(host_handle->host.get());
+    auto host = host_handle->host;
+    clear_frame_stream_request(host.get());
+    update_frame_stream(host, true);
     return 1;
 }
 
