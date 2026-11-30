@@ -25,6 +25,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      - name: Install the release runner's system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
       - run: python -m pip install 'PySide6==6.12.0' 'pytest==9.2.0'
       - if: matrix.scenario == 'release-suite'
         run: |
