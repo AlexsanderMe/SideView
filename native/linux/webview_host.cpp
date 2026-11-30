@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -59,6 +60,13 @@ struct SnapshotRequest {
     int width;
     int height;
     bool jpeg;
+};
+
+struct ScriptRequest {
+    Host *host;
+    int request_id;
+    nwv_quick_js_callback callback;
+    void *user_data;
 };
 
 const char *as_utf8(const void *value) {
@@ -259,6 +267,50 @@ void on_title_changed(GObject *object, GParamSpec *, Host *host) {
         NWV_EVENT_TITLE_CHANGED,
         webkit_web_view_get_title(WEBKIT_WEB_VIEW(object))
     );
+}
+
+void on_uri_changed(GObject *object, GParamSpec *, Host *host) {
+    HostGuard guard(host);
+    emit_event(host, NWV_EVENT_URL_CHANGED, webkit_web_view_get_uri(WEBKIT_WEB_VIEW(object)));
+}
+
+void on_history_changed(WebKitBackForwardList *, WebKitBackForwardListItem *, GList *, Host *host) {
+    HostGuard guard(host);
+    emit_event(host, NWV_EVENT_HISTORY_CHANGED);
+}
+
+void on_load_progress_changed(GObject *object, GParamSpec *, Host *host) {
+    HostGuard guard(host);
+    const double fraction = webkit_web_view_get_estimated_load_progress(WEBKIT_WEB_VIEW(object));
+    const auto progress = std::to_string(std::lround(std::clamp(fraction, 0.0, 1.0) * 100));
+    emit_event(host, NWV_EVENT_LOAD_PROGRESS, progress.c_str());
+}
+
+void finish_script(GObject *source, GAsyncResult *result, gpointer user_data) {
+    std::unique_ptr<ScriptRequest> request(static_cast<ScriptRequest *>(user_data));
+    Host *host = request->host;
+    GError *error = nullptr;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source), result, &error);
+    if (!host->destroyed) {
+        if (error || !value) {
+            request->callback(
+                request->user_data, request->request_id, 0,
+                error ? error->message : "WebKitGTK script execution failed."
+            );
+        } else if (jsc_value_is_undefined(value)) {
+            request->callback(request->user_data, request->request_id, 1, "null");
+        } else {
+            char *json = jsc_value_to_json(value, 0);
+            request->callback(
+                request->user_data, request->request_id, json ? 1 : 0,
+                json ? json : "JavaScript result is not JSON-serializable."
+            );
+            g_free(json);
+        }
+    }
+    g_clear_object(&value);
+    g_clear_error(&error);
+    host_unref(host);
 }
 
 void on_zoom_changed(GObject *object, GParamSpec *, Host *host) {
@@ -583,11 +635,7 @@ int start_snapshot(Host *host, SnapshotRequest *request) {
     return 1;
 }
 
-} // namespace
-
-extern "C" {
-
-NWV_EXPORT void *nwv_create(void *, const nwv_options *options) {
+Host *create_host(const nwv_options *options, bool show_immediately) {
     if (!initialize_gtk()) {
         return nullptr;
     }
@@ -647,6 +695,14 @@ NWV_EXPORT void *nwv_create(void *, const nwv_options *options) {
     g_signal_connect(host->webview, "load-changed", G_CALLBACK(on_load_changed), host);
     g_signal_connect(host->webview, "load-failed", G_CALLBACK(on_load_failed), host);
     g_signal_connect(host->webview, "notify::title", G_CALLBACK(on_title_changed), host);
+    g_signal_connect(host->webview, "notify::uri", G_CALLBACK(on_uri_changed), host);
+    g_signal_connect(host->webview, "notify::estimated-load-progress", G_CALLBACK(on_load_progress_changed), host);
+    g_signal_connect(
+        webkit_web_view_get_back_forward_list(host->webview),
+        "changed",
+        G_CALLBACK(on_history_changed),
+        host
+    );
     g_signal_connect(host->webview, "notify::zoom-level", G_CALLBACK(on_zoom_changed), host);
     g_signal_connect(host->webview, "scroll-event", G_CALLBACK(on_scroll_event), host);
     g_signal_connect(host->webview, "key-press-event", G_CALLBACK(on_key_press_event), host);
@@ -660,13 +716,31 @@ NWV_EXPORT void *nwv_create(void *, const nwv_options *options) {
     );
     gtk_widget_set_can_focus(GTK_WIDGET(host->webview), TRUE);
     gtk_window_set_default_size(GTK_WINDOW(host->plug), 1, 1);
-    gtk_widget_show_all(host->plug);
+    if (show_immediately) {
+        gtk_widget_show_all(host->plug);
+    } else {
+        // Qt needs the XID while its GtkPlug is still hidden.
+        gtk_widget_show_all(GTK_WIDGET(host->webview));
+        gtk_widget_realize(host->plug);
+    }
     host->native_view = static_cast<uintptr_t>(gtk_plug_get_id(GTK_PLUG(host->plug)));
     if (!host->native_view) {
         nwv_destroy(host);
         return nullptr;
     }
     return host;
+}
+
+} // namespace
+
+extern "C" {
+
+NWV_EXPORT void *nwv_create(void *, const nwv_options *options) {
+    return create_host(options, true);
+}
+
+NWV_EXPORT void *nwv_quick_create(const nwv_options *options) {
+    return create_host(options, false);
 }
 
 NWV_EXPORT uintptr_t nwv_get_native_view(void *handle) {
@@ -680,6 +754,9 @@ NWV_EXPORT void nwv_destroy(void *handle) {
         return;
     }
     host->destroyed = true;
+    host->callback = nullptr;
+    host->policy_callback = nullptr;
+    host->capture_callback = nullptr;
     if (host->cancellable) {
         g_cancellable_cancel(host->cancellable);
     }
@@ -698,6 +775,7 @@ NWV_EXPORT void nwv_destroy(void *handle) {
     }
     if (host->webview) {
         g_signal_handlers_disconnect_by_data(host->webview, host);
+        g_signal_handlers_disconnect_by_data(webkit_web_view_get_back_forward_list(host->webview), host);
     }
     if (host->plug) {
         gtk_widget_destroy(host->plug);
@@ -834,6 +912,56 @@ NWV_EXPORT int nwv_eval_js(void *handle, const void *script) {
         nullptr,
         nullptr
     );
+    return 1;
+}
+
+NWV_EXPORT int nwv_quick_eval_js(
+    void *handle,
+    int request_id,
+    const void *script,
+    nwv_quick_js_callback callback,
+    void *user_data
+) {
+    auto *host = static_cast<Host *>(handle);
+    const char *source = as_utf8(script);
+    if (!host || host->destroyed || !host->webview || !source || !callback) {
+        return 0;
+    }
+    auto *request = new ScriptRequest {host, request_id, callback, user_data};
+    host_ref(host);
+    webkit_web_view_evaluate_javascript(
+        host->webview, source, -1, nullptr, nullptr, host->cancellable, finish_script, request
+    );
+    return 1;
+}
+
+NWV_EXPORT int nwv_quick_stop(void *handle) {
+    auto *host = static_cast<Host *>(handle);
+    if (!host || host->destroyed || !host->webview) {
+        return 0;
+    }
+    webkit_web_view_stop_loading(host->webview);
+    return 1;
+}
+
+NWV_EXPORT void nwv_quick_set_visible(void *handle, int visible) {
+    auto *host = static_cast<Host *>(handle);
+    if (host && !host->destroyed && host->plug) {
+        gtk_widget_set_visible(host->plug, visible != 0);
+    }
+}
+
+NWV_EXPORT void nwv_quick_parent_moved(void *) {
+    // X11 moves the embedded window with its parent.
+}
+
+NWV_EXPORT int nwv_quick_focus(void *handle, int reason) {
+    auto *host = static_cast<Host *>(handle);
+    if (!host || host->destroyed || !host->webview || !host->plug
+        || !gtk_widget_get_mapped(host->plug) || reason != NWV_QUICK_FOCUS_PROGRAMMATIC) {
+        return 0;
+    }
+    gtk_widget_grab_focus(GTK_WIDGET(host->webview));
     return 1;
 }
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 @interface NWVNavigationDelegate : NSObject <WKNavigationDelegate>
 @property(nonatomic, assign) void *host;
@@ -24,7 +25,7 @@
 
 namespace {
 
-struct Host {
+struct Host : std::enable_shared_from_this<Host> {
     NSView *parent = nil;
     NSView *container = nil;
     NWVWebView *webview = nil;
@@ -41,6 +42,24 @@ struct Host {
     void *capture_user_data = nullptr;
     bool destroyed = false;
 };
+
+struct HostHandle {
+    std::shared_ptr<Host> host;
+};
+
+std::shared_ptr<Host> get_host(void *handle) {
+    return handle ? static_cast<HostHandle *>(handle)->host : nullptr;
+}
+
+std::shared_ptr<Host> pin_observed_host(void *pointer) {
+    return pointer ? static_cast<Host *>(pointer)->shared_from_this() : nullptr;
+}
+
+char quick_observation_context;
+
+NSArray<NSString *> *quick_observed_properties() {
+    return @[@"URL", @"canGoBack", @"canGoForward", @"estimatedProgress"];
+}
 
 NSString *as_string(const void *value) {
     if (!value) {
@@ -164,47 +183,117 @@ NSHTTPCookie *cookie_from_native(const nwv_cookie *cookie) {
     return [NSHTTPCookie cookieWithProperties:properties];
 }
 
+int capture_snapshot(void *handle, int request_id, bool jpeg, int x, int y, int width, int height) {
+    auto host = get_host(handle);
+    if (!host || host->destroyed || !host->webview) {
+        return 0;
+    }
+
+    const std::weak_ptr<Host> weak_host = host;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        auto host = weak_host.lock();
+        if (!host || host->destroyed || !host->webview) {
+            return;
+        }
+
+        WKSnapshotConfiguration *configuration = [[WKSnapshotConfiguration alloc] init];
+        configuration.afterScreenUpdates = YES;
+
+        if (width > 0 && height > 0) {
+            NSRect bounds = host->webview.bounds;
+            CGFloat rectX = MAX(0, x);
+            CGFloat rectY = MAX(0, y);
+            CGFloat rectWidth = MIN((CGFloat)width, NSWidth(bounds) - rectX);
+            CGFloat rectHeight = MIN((CGFloat)height, NSHeight(bounds) - rectY);
+
+            if (rectWidth <= 0 || rectHeight <= 0) {
+                emit_capture(host.get(), request_id, NO, nil, @"Capture region is outside the webview bounds.");
+                return;
+            }
+
+            if (![host->webview isFlipped]) {
+                rectY = NSHeight(bounds) - rectY - rectHeight;
+            }
+            configuration.rect = NSMakeRect(rectX, rectY, rectWidth, rectHeight);
+        }
+
+        [host->webview takeSnapshotWithConfiguration:configuration completionHandler:^(NSImage *snapshot, NSError *error) {
+            auto host = weak_host.lock();
+            if (!host || host->destroyed) {
+                return;
+            }
+            if (error || !snapshot) {
+                NSString *description = error.localizedDescription;
+                emit_capture(
+                    host.get(),
+                    request_id,
+                    NO,
+                    nil,
+                    description ?: (jpeg ? @"WKWebView JPEG snapshot failed." : @"WKWebView snapshot failed.")
+                );
+                return;
+            }
+
+            NSData *tiffData = [snapshot TIFFRepresentation];
+            NSBitmapImageRep *bitmap = tiffData ? [NSBitmapImageRep imageRepWithData:tiffData] : nil;
+            const auto format = jpeg ? NSBitmapImageFileTypeJPEG : NSBitmapImageFileTypePNG;
+            NSDictionary *properties = jpeg ? @{NSImageCompressionFactor: @0.72} : @{};
+            NSData *image = [bitmap representationUsingType:format properties:properties];
+
+            if (image.length == 0) {
+                NSString *message = jpeg ? @"Failed to encode WKWebView snapshot as JPEG."
+                                         : @"Failed to encode WKWebView snapshot as PNG.";
+                emit_capture(host.get(), request_id, NO, nil, message);
+                return;
+            }
+
+            emit_capture(host.get(), request_id, YES, image);
+        }];
+    });
+    return 1;
+}
+
 } // namespace
 
 @implementation NWVNavigationDelegate
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
-    Host *nativeHost = static_cast<Host *>(self.host);
+    auto nativeHost = pin_observed_host(self.host);
     NSString *urlValue = webView.URL.absoluteString;
     NSString *url = urlValue ? urlValue : @"";
-    emit_event(nativeHost, NWV_EVENT_NAVIGATION_STARTED, url);
+    emit_event(nativeHost.get(), NWV_EVENT_NAVIGATION_STARTED, url);
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    Host *nativeHost = static_cast<Host *>(self.host);
+    auto nativeHost = pin_observed_host(self.host);
     NSString *url = webView.URL.absoluteString;
     NSString *title = webView.title;
-    emit_event(nativeHost, NWV_EVENT_NAVIGATION_FINISHED, url ? url : @"");
-    emit_event(nativeHost, NWV_EVENT_TITLE_CHANGED, title ? title : @"");
+    emit_event(nativeHost.get(), NWV_EVENT_NAVIGATION_FINISHED, url ? url : @"");
+    emit_event(nativeHost.get(), NWV_EVENT_TITLE_CHANGED, title ? title : @"");
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    Host *nativeHost = static_cast<Host *>(self.host);
+    auto nativeHost = pin_observed_host(self.host);
     NSString *description = error.localizedDescription;
-    emit_event(nativeHost, NWV_EVENT_NAVIGATION_FAILED, description ? description : @"Navigation failed");
+    emit_event(nativeHost.get(), NWV_EVENT_NAVIGATION_FAILED, description ? description : @"Navigation failed");
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    Host *nativeHost = static_cast<Host *>(self.host);
+    auto nativeHost = pin_observed_host(self.host);
     NSString *description = error.localizedDescription;
-    emit_event(nativeHost, NWV_EVENT_NAVIGATION_FAILED, description ? description : @"Navigation failed");
+    emit_event(nativeHost.get(), NWV_EVENT_NAVIGATION_FAILED, description ? description : @"Navigation failed");
 }
 
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
                       decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
-    Host *nativeHost = static_cast<Host *>(self.host);
+    auto nativeHost = pin_observed_host(self.host);
     NSString *urlValue = navigationResponse.response.URL.absoluteString;
     NSString *url = urlValue ? urlValue : @"";
 
     if (!navigationResponse.canShowMIMEType) {
-        emit_event(nativeHost, NWV_EVENT_DOWNLOAD_REQUESTED, url);
-        decisionHandler(ask_policy(nativeHost, NWV_EVENT_DOWNLOAD_REQUESTED, url)
+        emit_event(nativeHost.get(), NWV_EVENT_DOWNLOAD_REQUESTED, url);
+        decisionHandler(ask_policy(nativeHost.get(), NWV_EVENT_DOWNLOAD_REQUESTED, url)
             ? WKNavigationResponsePolicyAllow
             : WKNavigationResponsePolicyCancel);
         return;
@@ -221,10 +310,10 @@ NSHTTPCookie *cookie_from_native(const nwv_cookie *cookie) {
     createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
                forNavigationAction:(WKNavigationAction *)navigationAction
                     windowFeatures:(WKWindowFeatures *)windowFeatures {
-    Host *nativeHost = static_cast<Host *>(self.host);
+    auto nativeHost = pin_observed_host(self.host);
     NSString *urlValue = navigationAction.request.URL.absoluteString;
     NSString *url = urlValue ? urlValue : @"";
-    emit_event(nativeHost, NWV_EVENT_NEW_WINDOW_REQUESTED, url);
+    emit_event(nativeHost.get(), NWV_EVENT_NEW_WINDOW_REQUESTED, url);
     return nil;
 }
 
@@ -234,7 +323,7 @@ NSHTTPCookie *cookie_from_native(const nwv_cookie *cookie) {
 
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
-    Host *nativeHost = static_cast<Host *>(self.host);
+    auto nativeHost = pin_observed_host(self.host);
     id body = message.body;
     NSString *text = nil;
 
@@ -249,20 +338,44 @@ NSHTTPCookie *cookie_from_native(const nwv_cookie *cookie) {
         text = [body description];
     }
 
-    emit_event(nativeHost, NWV_EVENT_SCRIPT_MESSAGE, text ? text : @"");
+    emit_event(nativeHost.get(), NWV_EVENT_SCRIPT_MESSAGE, text ? text : @"");
 }
 
 @end
 
 @implementation NWVWebView
 
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                     ofObject:(id)object
+                       change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                      context:(void *)context {
+    if (context != &quick_observation_context) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+
+    auto host = pin_observed_host(self.host);
+    if ([keyPath isEqualToString:@"URL"]) {
+        emit_event(host.get(), NWV_EVENT_URL_CHANGED, self.URL.absoluteString ?: @"");
+    } else if ([keyPath isEqualToString:@"estimatedProgress"]) {
+        int progress = static_cast<int>(std::lround(std::clamp(self.estimatedProgress, 0.0, 1.0) * 100));
+        emit_event(host.get(), NWV_EVENT_LOAD_PROGRESS, [NSString stringWithFormat:@"%d", progress]);
+    } else {
+        emit_event(host.get(), NWV_EVENT_HISTORY_CHANGED);
+    }
+}
+
 - (void)magnifyWithEvent:(NSEvent *)event {
+    auto host = pin_observed_host(self.host);
     [super magnifyWithEvent:event];
+    if (!host || host->destroyed) {
+        return;
+    }
     double factor = std::clamp(static_cast<double>(self.magnification), 0.25, 5.0);
     if (self.magnification != factor) {
         self.magnification = factor;
     }
-    emit_zoom_factor_changed(static_cast<Host *>(self.host), factor);
+    emit_zoom_factor_changed(host.get(), factor);
 }
 
 @end
@@ -270,15 +383,13 @@ NSHTTPCookie *cookie_from_native(const nwv_cookie *cookie) {
 extern "C" {
 
 NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
-    __block Host *host = new Host();
+    if (!parent_view) {
+        return nullptr;
+    }
+    auto host = std::make_shared<Host>();
 
     run_on_main_sync(^{
         host->parent = (__bridge NSView *)parent_view;
-        if (!host->parent) {
-            delete host;
-            host = nullptr;
-            return;
-        }
 
         NSRect frame = [host->parent bounds];
         host->container = [[NSView alloc] initWithFrame:frame];
@@ -290,7 +401,7 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
         configuration.websiteDataStore = host->dataStore;
         host->userContentController = [[WKUserContentController alloc] init];
         host->scriptMessageHandler = [[NWVScriptMessageHandler alloc] init];
-        host->scriptMessageHandler.host = host;
+        host->scriptMessageHandler.host = host.get();
         [host->userContentController addScriptMessageHandler:host->scriptMessageHandler name:@"nativeWebView"];
         configuration.userContentController = host->userContentController;
 
@@ -299,7 +410,7 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
         }
 
         host->webview = [[NWVWebView alloc] initWithFrame:frame configuration:configuration];
-        host->webview.host = host;
+        host->webview.host = host.get();
         host->webview.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         host->webview.allowsMagnification = YES;
 
@@ -313,36 +424,54 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
         }
 
         host->navigationDelegate = [[NWVNavigationDelegate alloc] init];
-        host->navigationDelegate.host = host;
+        host->navigationDelegate.host = host.get();
         host->webview.navigationDelegate = host->navigationDelegate;
         host->uiDelegate = [[NWVUIDelegate alloc] init];
-        host->uiDelegate.host = host;
+        host->uiDelegate.host = host.get();
         host->webview.UIDelegate = host->uiDelegate;
 
         [host->container addSubview:host->webview];
         [host->parent addSubview:host->container];
+        for (NSString *keyPath in quick_observed_properties()) {
+            [host->webview addObserver:host->webview
+                           forKeyPath:keyPath
+                              options:0
+                              context:&quick_observation_context];
+        }
     });
 
-    return host;
+    return new HostHandle { host };
 }
 
 NWV_EXPORT uintptr_t nwv_get_native_view(void *handle) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     return host && !host->destroyed && host->container
         ? reinterpret_cast<uintptr_t>((__bridge void *)host->container)
         : 0;
 }
 
 NWV_EXPORT void nwv_destroy(void *handle) {
-    auto *host = static_cast<Host *>(handle);
-    if (!host) {
+    auto *host_handle = static_cast<HostHandle *>(handle);
+    if (!host_handle) {
         return;
     }
+    auto host = host_handle->host;
 
     run_on_main_sync(^{
         host->destroyed = true;
+        host->callback = nullptr;
+        host->policy_callback = nullptr;
+        host->capture_callback = nullptr;
+        host->webview.host = nullptr;
+        host->navigationDelegate.host = nullptr;
+        host->uiDelegate.host = nullptr;
+        host->scriptMessageHandler.host = nullptr;
+        for (NSString *keyPath in quick_observed_properties()) {
+            [host->webview removeObserver:host->webview forKeyPath:keyPath context:&quick_observation_context];
+        }
         host->webview.navigationDelegate = nil;
         host->webview.UIDelegate = nil;
+        [host->webview stopLoading];
         [host->userContentController removeScriptMessageHandlerForName:@"nativeWebView"];
         [host->webview removeFromSuperview];
         [host->container removeFromSuperview];
@@ -350,27 +479,28 @@ NWV_EXPORT void nwv_destroy(void *handle) {
         host->dataStore = nil;
         host->userContentController = nil;
         host->container = nil;
+        host->parent = nil;
         host->navigationDelegate = nil;
         host->uiDelegate = nil;
         host->scriptMessageHandler = nil;
     });
 
-    delete host;
+    delete host_handle;
 }
 
 NWV_EXPORT void nwv_set_event_callback(void *handle, nwv_event_callback callback, void *user_data) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host) {
         return;
     }
 
     host->callback = callback;
     host->callback_user_data = user_data;
-    emit_event(host, NWV_EVENT_READY);
+    emit_event(host.get(), NWV_EVENT_READY);
 }
 
 NWV_EXPORT void nwv_set_policy_callback(void *handle, nwv_policy_callback callback, void *user_data) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host) {
         return;
     }
@@ -380,7 +510,7 @@ NWV_EXPORT void nwv_set_policy_callback(void *handle, nwv_policy_callback callba
 }
 
 NWV_EXPORT void nwv_set_capture_callback(void *handle, nwv_capture_callback callback, void *user_data) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host) {
         return;
     }
@@ -390,14 +520,14 @@ NWV_EXPORT void nwv_set_capture_callback(void *handle, nwv_capture_callback call
 }
 
 NWV_EXPORT void nwv_resize(void *handle, int width, int height) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     run_on_main_sync(^{
-        resize_host(host, width, height);
+        resize_host(host.get(), width, height);
     });
 }
 
 NWV_EXPORT int nwv_navigate(void *handle, const void *url) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     NSString *urlString = as_string(url);
     if (!host || host->destroyed || !urlString) {
         return 0;
@@ -414,7 +544,7 @@ NWV_EXPORT int nwv_navigate(void *handle, const void *url) {
 }
 
 NWV_EXPORT int nwv_set_html(void *handle, const void *html, const void *base_url) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     NSString *htmlString = as_string(html);
     NSString *baseString = as_string(base_url);
     if (!host || host->destroyed || !htmlString) {
@@ -430,7 +560,7 @@ NWV_EXPORT int nwv_set_html(void *handle, const void *html, const void *base_url
 }
 
 NWV_EXPORT int nwv_reload(void *handle) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host || host->destroyed) {
         return 0;
     }
@@ -441,7 +571,7 @@ NWV_EXPORT int nwv_reload(void *handle) {
 }
 
 NWV_EXPORT int nwv_go_back(void *handle) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host || host->destroyed) {
         return 0;
     }
@@ -452,7 +582,7 @@ NWV_EXPORT int nwv_go_back(void *handle) {
 }
 
 NWV_EXPORT int nwv_go_forward(void *handle) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host || host->destroyed) {
         return 0;
     }
@@ -463,7 +593,7 @@ NWV_EXPORT int nwv_go_forward(void *handle) {
 }
 
 NWV_EXPORT int nwv_eval_js(void *handle, const void *script) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     NSString *scriptString = as_string(script);
     if (!host || host->destroyed || !scriptString) {
         return 0;
@@ -474,8 +604,93 @@ NWV_EXPORT int nwv_eval_js(void *handle, const void *script) {
     return 1;
 }
 
+NWV_EXPORT int nwv_quick_eval_js(
+    void *handle,
+    int request_id,
+    const void *script,
+    nwv_quick_js_callback callback,
+    void *user_data
+) {
+    auto host = get_host(handle);
+    NSString *source = as_string(script);
+    if (!host || host->destroyed || !host->webview || !source || !callback) {
+        return 0;
+    }
+
+    const std::weak_ptr<Host> weak_host = host;
+    run_on_main_sync(^{
+        [host->webview evaluateJavaScript:source completionHandler:^(id value, NSError *error) {
+            auto current_host = weak_host.lock();
+            if (!current_host || current_host->destroyed) {
+                return;
+            }
+
+            if (error) {
+                NSString *message = error.userInfo[@"WKJavaScriptExceptionMessage"];
+                message = message.length ? message : error.localizedDescription;
+                callback(user_data, request_id, 0, message.UTF8String);
+                return;
+            }
+
+            id json_value = value ?: NSNull.null;
+            NSString *json = nil;
+            if ([NSJSONSerialization isValidJSONObject:@[json_value]]) {
+                NSData *data = [NSJSONSerialization dataWithJSONObject:json_value
+                                                               options:NSJSONWritingFragmentsAllowed
+                                                                 error:nullptr];
+                if (data) {
+                    json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                }
+            }
+            callback(
+                user_data, request_id, json ? 1 : 0,
+                (json ?: @"JavaScript result is not JSON-serializable.").UTF8String
+            );
+        }];
+    });
+    return 1;
+}
+
+NWV_EXPORT int nwv_quick_stop(void *handle) {
+    auto host = get_host(handle);
+    if (!host || host->destroyed || !host->webview) {
+        return 0;
+    }
+    run_on_main_sync(^{
+        [host->webview stopLoading];
+    });
+    return 1;
+}
+
+NWV_EXPORT void nwv_quick_set_visible(void *handle, int visible) {
+    auto host = get_host(handle);
+    if (host && !host->destroyed) {
+        run_on_main_sync(^{
+            host->container.hidden = visible == 0;
+        });
+    }
+}
+
+NWV_EXPORT void nwv_quick_parent_moved(void *) {
+    // AppKit propagates geometry and backing-scale changes through the view hierarchy.
+}
+
+NWV_EXPORT int nwv_quick_focus(void *handle, int reason) {
+    auto host = get_host(handle);
+    if (!host || host->destroyed || reason != NWV_QUICK_FOCUS_PROGRAMMATIC) {
+        return 0;
+    }
+    __block BOOL accepted = NO;
+    run_on_main_sync(^{
+        if (![host->webview isHiddenOrHasHiddenAncestor]) {
+            accepted = [host->webview.window makeFirstResponder:host->webview];
+        }
+    });
+    return accepted ? 1 : 0;
+}
+
 NWV_EXPORT int nwv_add_document_script(void *handle, const void *script) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     NSString *scriptString = as_string(script);
     if (!host || host->destroyed || !host->userContentController || !scriptString) {
         return 0;
@@ -493,7 +708,7 @@ NWV_EXPORT int nwv_add_document_script(void *handle, const void *script) {
 }
 
 NWV_EXPORT int nwv_set_default_context_menu_enabled(void *handle, int enabled) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host || host->destroyed) {
         return 0;
     }
@@ -510,114 +725,11 @@ NWV_EXPORT int nwv_set_devtools_enabled(void *handle, int enabled) {
 }
 
 NWV_EXPORT int nwv_capture_png(void *handle, int request_id, int x, int y, int width, int height) {
-    auto *host = static_cast<Host *>(handle);
-    if (!host || host->destroyed || !host->webview) {
-        return 0;
-    }
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!host || host->destroyed || !host->webview) {
-            return;
-        }
-
-        WKSnapshotConfiguration *configuration = [[WKSnapshotConfiguration alloc] init];
-        configuration.afterScreenUpdates = YES;
-
-        if (width > 0 && height > 0) {
-            NSRect bounds = host->webview.bounds;
-            CGFloat rectX = MAX(0, x);
-            CGFloat rectY = MAX(0, y);
-            CGFloat rectWidth = MIN((CGFloat)width, NSWidth(bounds) - rectX);
-            CGFloat rectHeight = MIN((CGFloat)height, NSHeight(bounds) - rectY);
-
-            if (rectWidth <= 0 || rectHeight <= 0) {
-                emit_capture(host, request_id, NO, nil, @"Capture region is outside the webview bounds.");
-                return;
-            }
-
-            if (![host->webview isFlipped]) {
-                rectY = NSHeight(bounds) - rectY - rectHeight;
-            }
-            configuration.rect = NSMakeRect(rectX, rectY, rectWidth, rectHeight);
-        }
-
-        [host->webview takeSnapshotWithConfiguration:configuration completionHandler:^(NSImage *snapshot, NSError *error) {
-            if (!host || host->destroyed) {
-                return;
-            }
-            if (error || !snapshot) {
-                NSString *description = error.localizedDescription;
-                emit_capture(
-                    host,
-                    request_id,
-                    NO,
-                    nil,
-                    description ? description : @"WKWebView snapshot failed."
-                );
-                return;
-            }
-
-            NSData *tiffData = [snapshot TIFFRepresentation];
-            NSBitmapImageRep *bitmap = tiffData ? [NSBitmapImageRep imageRepWithData:tiffData] : nil;
-            NSData *pngData = bitmap
-                ? [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
-                : nil;
-
-            if (pngData.length == 0) {
-                emit_capture(host, request_id, NO, nil, @"Failed to encode WKWebView snapshot as PNG.");
-                return;
-            }
-
-            emit_capture(host, request_id, YES, pngData);
-        }];
-    });
-    return 1;
+    return capture_snapshot(handle, request_id, false, x, y, width, height);
 }
 
 NWV_EXPORT int nwv_capture_jpeg(void *handle, int request_id) {
-    auto *host = static_cast<Host *>(handle);
-    if (!host || host->destroyed || !host->webview) {
-        return 0;
-    }
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!host || host->destroyed || !host->webview) {
-            return;
-        }
-
-        WKSnapshotConfiguration *configuration = [[WKSnapshotConfiguration alloc] init];
-        configuration.afterScreenUpdates = YES;
-        [host->webview takeSnapshotWithConfiguration:configuration completionHandler:^(NSImage *snapshot, NSError *error) {
-            if (!host || host->destroyed) {
-                return;
-            }
-            if (error || !snapshot) {
-                NSString *description = error.localizedDescription;
-                emit_capture(
-                    host,
-                    request_id,
-                    NO,
-                    nil,
-                    description ? description : @"WKWebView JPEG snapshot failed."
-                );
-                return;
-            }
-
-            NSData *tiffData = [snapshot TIFFRepresentation];
-            NSBitmapImageRep *bitmap = tiffData ? [NSBitmapImageRep imageRepWithData:tiffData] : nil;
-            NSData *jpegData = bitmap
-                ? [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @0.72}]
-                : nil;
-
-            if (jpegData.length == 0) {
-                emit_capture(host, request_id, NO, nil, @"Failed to encode WKWebView snapshot as JPEG.");
-                return;
-            }
-
-            emit_capture(host, request_id, YES, jpegData);
-        }];
-    });
-    return 1;
+    return capture_snapshot(handle, request_id, true, 0, 0, 0, 0);
 }
 
 NWV_EXPORT int nwv_start_frame_stream(void *, int, int, int, int) {
@@ -629,7 +741,7 @@ NWV_EXPORT int nwv_stop_frame_stream(void *) {
 }
 
 NWV_EXPORT int nwv_set_cookie(void *handle, const nwv_cookie *cookie) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host || host->destroyed || !host->dataStore || !cookie) {
         return 0;
     }
@@ -650,15 +762,16 @@ NWV_EXPORT int nwv_set_cookie(void *handle, const nwv_cookie *cookie) {
 }
 
 NWV_EXPORT int nwv_clear_cookies(void *handle) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host || host->destroyed || !host->dataStore) {
         return 0;
     }
 
     run_on_main_sync(^{
-        [host->dataStore.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+        WKHTTPCookieStore *cookie_store = host->dataStore.httpCookieStore;
+        [cookie_store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
             for (NSHTTPCookie *cookie in cookies) {
-                [host->dataStore.httpCookieStore deleteCookie:cookie completionHandler:^{
+                [cookie_store deleteCookie:cookie completionHandler:^{
                 }];
             }
         }];
@@ -667,17 +780,17 @@ NWV_EXPORT int nwv_clear_cookies(void *handle) {
 }
 
 NWV_EXPORT int nwv_can_go_back(void *handle) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     return host && !host->destroyed && host->webview.canGoBack ? 1 : 0;
 }
 
 NWV_EXPORT int nwv_can_go_forward(void *handle) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     return host && !host->destroyed && host->webview.canGoForward ? 1 : 0;
 }
 
 NWV_EXPORT int nwv_set_zoom_factor(void *handle, double factor) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host || host->destroyed || !std::isfinite(factor) || factor < 0.25 || factor > 5.0) {
         return 0;
     }
@@ -691,7 +804,7 @@ NWV_EXPORT int nwv_set_zoom_factor(void *handle, double factor) {
 }
 
 NWV_EXPORT double nwv_get_zoom_factor(void *handle) {
-    auto *host = static_cast<Host *>(handle);
+    auto host = get_host(handle);
     if (!host || host->destroyed) {
         return 0.0;
     }
