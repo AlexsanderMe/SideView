@@ -46,6 +46,12 @@ static void capture(void *user, int, int success, const uint8_t *bytes, size_t s
 }
 
 static void event(void *user, int type, const void *message) {
+    if (type == NWV_EVENT_LOAD_PROGRESS) {
+        const auto *sample = static_cast<const char *>(message);
+        char *end = nullptr;
+        const auto value = std::strtol(sample, &end, 10);
+        check(end != sample && *end == '\0' && value >= 0 && value <= 100, "progress is within 0–100");
+    }
     if (type == NWV_EVENT_TITLE_CHANGED && std::strcmp(static_cast<const char *>(message), "changed while visible") == 0) {
         static_cast<State *>(user)->title = true;
     }

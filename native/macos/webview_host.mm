@@ -357,7 +357,9 @@ int capture_snapshot(void *handle, int request_id, bool jpeg, int x, int y, int 
     } else if ([keyPath isEqualToString:@"title"]) {
         emit_event(host.get(), NWV_EVENT_TITLE_CHANGED, self.title ?: @"");
     } else if ([keyPath isEqualToString:@"estimatedProgress"]) {
-        int progress = static_cast<int>(std::lround(std::clamp(self.estimatedProgress, 0.0, 1.0) * 100));
+        const double fraction = self.estimatedProgress;
+        const double bounded = std::isfinite(fraction) ? std::clamp(fraction, 0.0, 1.0) : 0.0;
+        const int progress = static_cast<int>(std::lround(bounded * 100));
         emit_event(host.get(), NWV_EVENT_LOAD_PROGRESS, [NSString stringWithFormat:@"%d", progress]);
     } else {
         emit_event(host.get(), NWV_EVENT_HISTORY_CHANGED);

@@ -283,7 +283,8 @@ void on_history_changed(WebKitBackForwardList *, WebKitBackForwardListItem *, GL
 void on_load_progress_changed(GObject *object, GParamSpec *, Host *host) {
     HostGuard guard(host);
     const double fraction = webkit_web_view_get_estimated_load_progress(WEBKIT_WEB_VIEW(object));
-    const auto progress = std::to_string(std::lround(std::clamp(fraction, 0.0, 1.0) * 100));
+    const double bounded = std::isfinite(fraction) ? std::clamp(fraction, 0.0, 1.0) : 0.0;
+    const auto progress = std::to_string(std::lround(bounded * 100));
     emit_event(host, NWV_EVENT_LOAD_PROGRESS, progress.c_str());
 }
 

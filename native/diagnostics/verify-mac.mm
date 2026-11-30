@@ -29,6 +29,12 @@ struct State {
 };
 
 static void event(void *user, int type, const void *message) {
+    if (type == NWV_EVENT_LOAD_PROGRESS) {
+        const auto *sample = static_cast<const char *>(message);
+        char *end = nullptr;
+        const auto value = std::strtol(sample, &end, 10);
+        check(end != sample && *end == '\0' && value >= 0 && value <= 100, "progress is within 0–100");
+    }
     auto *state = static_cast<State *>(user);
     if (type == NWV_EVENT_NAVIGATION_FINISHED) state->loaded = true;
     if (type == NWV_EVENT_TITLE_CHANGED && std::strcmp(static_cast<const char *>(message), "updated by script") == 0) {
