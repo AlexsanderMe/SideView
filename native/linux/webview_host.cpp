@@ -19,6 +19,7 @@
 namespace {
 
 constexpr const char *kScriptMessageHandler = "nativeWebView";
+constexpr const char *kSurfaceDestroyed = "The browser surface was destroyed.";
 constexpr double kZoomStep = 1.1;
 constexpr double kMinimumZoom = 0.25;
 constexpr double kMaximumZoom = 5.0;
@@ -236,7 +237,7 @@ void on_load_changed(WebKitWebView *webview, WebKitLoadEvent event, Host *host) 
             return;
         }
         emit_event(host, NWV_EVENT_NAVIGATION_FINISHED, uri);
-        if (host->destroyed) {
+        if (host->webview != webview) {
             return;
         }
         emit_event(host, NWV_EVENT_TITLE_CHANGED, webkit_web_view_get_title(webview));
@@ -286,13 +287,51 @@ void on_load_progress_changed(GObject *object, GParamSpec *, Host *host) {
     emit_event(host, NWV_EVENT_LOAD_PROGRESS, progress.c_str());
 }
 
+void disconnect_webview_signals(WebKitWebView *webview, Host *host) {
+    g_signal_handlers_disconnect_by_data(webview, host);
+    if (auto *history = webkit_web_view_get_back_forward_list(webview)) {
+        g_signal_handlers_disconnect_by_data(history, host);
+    }
+}
+
+void on_webview_destroy(GtkWidget *widget, Host *host) {
+    HostGuard guard(host);
+    host->webview = nullptr;
+    disconnect_webview_signals(WEBKIT_WEB_VIEW(widget), host);
+    g_cancellable_cancel(host->cancellable);
+}
+
+void on_plug_destroy(GtkWidget *, Host *host) {
+    host->plug = nullptr;
+    host->native_view = 0;
+}
+
+GdkFilterReturn on_plug_xevent(GdkXEvent *native_event, GdkEvent *, gpointer data) {
+    const auto *event = static_cast<const XEvent *>(native_event);
+    auto *plug = GTK_WIDGET(data);
+    GdkWindow *window = gtk_widget_get_window(plug);
+    if (event->type != DestroyNotify || !window || event->xdestroywindow.window != GDK_WINDOW_XID(window)) {
+        return GDK_FILTER_CONTINUE;
+    }
+
+    // Let GTK release its frame clock before GDK handles the external destruction.
+    // Unmapping the GtkPlug still sends XEmbed requests to the already-dead XID.
+    GdkDisplay *display = gdk_window_get_display(window);
+    gdk_x11_display_error_trap_push(display);
+    gtk_widget_destroy(plug);
+    gdk_x11_display_error_trap_pop_ignored(display);
+    return GDK_FILTER_REMOVE;
+}
+
 void finish_script(GObject *source, GAsyncResult *result, gpointer user_data) {
     std::unique_ptr<ScriptRequest> request(static_cast<ScriptRequest *>(user_data));
     Host *host = request->host;
     GError *error = nullptr;
     JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source), result, &error);
     if (!host->destroyed) {
-        if (error || !value) {
+        if (!host->webview) {
+            request->callback(request->user_data, request->request_id, 0, kSurfaceDestroyed);
+        } else if (error || !value) {
             request->callback(
                 request->user_data, request->request_id, 0,
                 error ? error->message : "WebKitGTK script execution failed."
@@ -371,6 +410,9 @@ void on_script_message(
     Host *host
 ) {
     HostGuard guard(host);
+    if (!host->webview) {
+        return;
+    }
     JSCValue *value = webkit_javascript_result_get_js_value(result);
     if (!value) {
         return;
@@ -528,7 +570,9 @@ void finish_snapshot(GObject *source, GAsyncResult *result, gpointer user_data) 
     );
 
     if (!host->destroyed) {
-        if (!surface) {
+        if (!host->webview) {
+            emit_capture_error(host, request->request_id, kSurfaceDestroyed);
+        } else if (!surface) {
             emit_capture_error(
                 host,
                 request->request_id,
@@ -668,6 +712,13 @@ Host *create_host(const nwv_options *options, bool show_immediately) {
     }
     host->script_handler_registered = true;
 
+    host->plug = gtk_plug_new(0);
+    if (!host->plug) {
+        nwv_destroy(host);
+        return nullptr;
+    }
+    g_signal_connect(host->plug, "destroy", G_CALLBACK(on_plug_destroy), host);
+
     host->webview = WEBKIT_WEB_VIEW(g_object_new(
         WEBKIT_TYPE_WEB_VIEW,
         "web-context",
@@ -676,11 +727,11 @@ Host *create_host(const nwv_options *options, bool show_immediately) {
         host->content_manager,
         nullptr
     ));
-    host->plug = gtk_plug_new(0);
-    if (!host->webview || !host->plug) {
+    if (!host->webview) {
         nwv_destroy(host);
         return nullptr;
     }
+    g_signal_connect(host->webview, "destroy", G_CALLBACK(on_webview_destroy), host);
 
     WebKitSettings *settings = webkit_web_view_get_settings(host->webview);
     webkit_settings_set_media_playback_requires_user_gesture(settings, FALSE);
@@ -697,12 +748,9 @@ Host *create_host(const nwv_options *options, bool show_immediately) {
     g_signal_connect(host->webview, "notify::title", G_CALLBACK(on_title_changed), host);
     g_signal_connect(host->webview, "notify::uri", G_CALLBACK(on_uri_changed), host);
     g_signal_connect(host->webview, "notify::estimated-load-progress", G_CALLBACK(on_load_progress_changed), host);
-    g_signal_connect(
-        webkit_web_view_get_back_forward_list(host->webview),
-        "changed",
-        G_CALLBACK(on_history_changed),
-        host
-    );
+    if (auto *history = webkit_web_view_get_back_forward_list(host->webview)) {
+        g_signal_connect(history, "changed", G_CALLBACK(on_history_changed), host);
+    }
     g_signal_connect(host->webview, "notify::zoom-level", G_CALLBACK(on_zoom_changed), host);
     g_signal_connect(host->webview, "scroll-event", G_CALLBACK(on_scroll_event), host);
     g_signal_connect(host->webview, "key-press-event", G_CALLBACK(on_key_press_event), host);
@@ -728,6 +776,7 @@ Host *create_host(const nwv_options *options, bool show_immediately) {
         nwv_destroy(host);
         return nullptr;
     }
+    gdk_window_add_filter(gtk_widget_get_window(host->plug), on_plug_xevent, host->plug);
     return host;
 }
 
@@ -757,34 +806,28 @@ NWV_EXPORT void nwv_destroy(void *handle) {
     host->callback = nullptr;
     host->policy_callback = nullptr;
     host->capture_callback = nullptr;
+    if (host->content_manager) {
+        g_signal_handlers_disconnect_by_data(host->content_manager, host);
+        if (host->script_handler_registered) {
+            webkit_user_content_manager_unregister_script_message_handler(
+                host->content_manager,
+                kScriptMessageHandler
+            );
+        }
+    }
+    if (host->webview) {
+        disconnect_webview_signals(host->webview, host);
+    }
     if (host->cancellable) {
         g_cancellable_cancel(host->cancellable);
     }
     if (host->webview) {
         webkit_web_view_stop_loading(host->webview);
     }
-    if (host->content_manager && host->script_handler_registered) {
-        webkit_user_content_manager_unregister_script_message_handler(
-            host->content_manager,
-            kScriptMessageHandler
-        );
-        host->script_handler_registered = false;
-    }
-    if (host->content_manager) {
-        g_signal_handlers_disconnect_by_data(host->content_manager, host);
-    }
-    if (host->webview) {
-        g_signal_handlers_disconnect_by_data(host->webview, host);
-        g_signal_handlers_disconnect_by_data(webkit_web_view_get_back_forward_list(host->webview), host);
-    }
     if (host->plug) {
         gtk_widget_destroy(host->plug);
-        host->plug = nullptr;
-        host->webview = nullptr;
-    } else if (host->webview) {
-        gtk_widget_destroy(GTK_WIDGET(host->webview));
-        host->webview = nullptr;
     }
+    host->webview = nullptr;
     if (host->content_manager) {
         g_object_unref(host->content_manager);
         host->content_manager = nullptr;
@@ -842,7 +885,7 @@ NWV_EXPORT void nwv_set_capture_callback(
 
 NWV_EXPORT void nwv_resize(void *handle, int width, int height) {
     auto *host = static_cast<Host *>(handle);
-    if (!host || host->destroyed || !host->plug || width <= 0 || height <= 0) {
+    if (!host || host->destroyed || !host->plug || !host->webview || width <= 0 || height <= 0) {
         return;
     }
     gtk_window_resize(GTK_WINDOW(host->plug), width, height);

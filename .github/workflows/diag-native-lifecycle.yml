@@ -1,0 +1,94 @@
+name: Native lifecycle diagnostics
+
+on:
+  push:
+    branches: [diag/native-lifecycle-20261130]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GDK_BACKEND: x11
+      WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Install GTK, WebKitGTK and Xvfb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth
+      - name: Build native hosts and probe
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/sideview-before" HEAD^
+          for state in before after; do
+            if [ "$state" = before ]; then
+              source="$RUNNER_TEMP/sideview-before/native"
+            else
+              source="$GITHUB_WORKSPACE/native"
+            fi
+            build="$RUNNER_TEMP/build-$state"
+            cmake -S "$source" -B "$build" -DCMAKE_BUILD_TYPE=Debug
+            cmake --build "$build" --parallel 2
+            g++ -std=c++17 -Wall -Wextra native/diagnostics/verify-linux.cpp \
+              -I "$source" -L "$build" -Wl,-rpath,"$build" -lsideview_native \
+              $(pkg-config --cflags --libs webkit2gtk-4.1 gtk+-x11-3.0 x11) \
+              -o "$build/verify"
+          done
+      - name: Reproduce stale XID and exercise teardown after the fix
+        run: |
+          if xvfb-run -a "$RUNNER_TEMP/build-before/verify" plug > "$RUNNER_TEMP/before.log" 2>&1; then
+            echo "Expected baseline GtkPlug failure"; exit 1
+          fi
+          cat "$RUNNER_TEMP/before.log"
+          /bin/grep -F 'FAIL: destroyed GtkPlug revoked the XID before finalization' "$RUNNER_TEMP/before.log"
+          export G_DEBUG=fatal-criticals
+          for scenario in plug foreign normal; do
+            xvfb-run -a "$RUNNER_TEMP/build-after/verify" "$scenario"
+          done
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Build native hosts and Cocoa probe
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/sideview-before" HEAD^
+          for state in before after; do
+            if [ "$state" = before ]; then
+              source="$RUNNER_TEMP/sideview-before/native"
+            else
+              source="$GITHUB_WORKSPACE/native"
+            fi
+            build="$RUNNER_TEMP/build-$state"
+            cmake -S "$source" -B "$build" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+            cmake --build "$build" --parallel 2
+            clang++ -std=c++17 -fobjc-arc native/diagnostics/verify-mac.mm \
+              -I "$source" -L "$build" -Wl,-rpath,"$build" \
+              -lsideview_native -framework Cocoa -o "$build/verify"
+          done
+      - name: Reproduce both regressions and validate WKWebView at runtime
+        run: |
+          before="$RUNNER_TEMP/build-before/verify"
+          after="$RUNNER_TEMP/build-after/verify"
+          if "$before" title > "$RUNNER_TEMP/before-title.log" 2>&1; then
+            echo "Expected baseline dynamic-title failure"; exit 1
+          fi
+          cat "$RUNNER_TEMP/before-title.log"
+          /usr/bin/grep -F 'FAIL: dynamic title after navigation' "$RUNNER_TEMP/before-title.log"
+          if "$before" parent > "$RUNNER_TEMP/before-parent.log" 2>&1; then
+            echo "Expected baseline retained-parent failure"; exit 1
+          fi
+          cat "$RUNNER_TEMP/before-parent.log"
+          /usr/bin/grep -F "FAIL: native browser does not retain the caller's parent view" "$RUNNER_TEMP/before-parent.log"
+          for scenario in title parent js; do
+            "$after" "$scenario"
+          done

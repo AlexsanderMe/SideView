@@ -26,7 +26,6 @@
 namespace {
 
 struct Host : std::enable_shared_from_this<Host> {
-    NSView *parent = nil;
     NSView *container = nil;
     NWVWebView *webview = nil;
     WKWebsiteDataStore *dataStore = nil;
@@ -55,10 +54,10 @@ std::shared_ptr<Host> pin_observed_host(void *pointer) {
     return pointer ? static_cast<Host *>(pointer)->shared_from_this() : nullptr;
 }
 
-char quick_observation_context;
+char observation_context;
 
-NSArray<NSString *> *quick_observed_properties() {
-    return @[@"URL", @"canGoBack", @"canGoForward", @"estimatedProgress"];
+NSArray<NSString *> *observed_properties() {
+    return @[@"URL", @"title", @"canGoBack", @"canGoForward", @"estimatedProgress"];
 }
 
 NSString *as_string(const void *value) {
@@ -267,9 +266,7 @@ int capture_snapshot(void *handle, int request_id, bool jpeg, int x, int y, int 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     auto nativeHost = pin_observed_host(self.host);
     NSString *url = webView.URL.absoluteString;
-    NSString *title = webView.title;
     emit_event(nativeHost.get(), NWV_EVENT_NAVIGATION_FINISHED, url ? url : @"");
-    emit_event(nativeHost.get(), NWV_EVENT_TITLE_CHANGED, title ? title : @"");
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
@@ -349,7 +346,7 @@ int capture_snapshot(void *handle, int request_id, bool jpeg, int x, int y, int 
                      ofObject:(id)object
                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
                       context:(void *)context {
-    if (context != &quick_observation_context) {
+    if (context != &observation_context) {
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
         return;
     }
@@ -357,6 +354,8 @@ int capture_snapshot(void *handle, int request_id, bool jpeg, int x, int y, int 
     auto host = pin_observed_host(self.host);
     if ([keyPath isEqualToString:@"URL"]) {
         emit_event(host.get(), NWV_EVENT_URL_CHANGED, self.URL.absoluteString ?: @"");
+    } else if ([keyPath isEqualToString:@"title"]) {
+        emit_event(host.get(), NWV_EVENT_TITLE_CHANGED, self.title ?: @"");
     } else if ([keyPath isEqualToString:@"estimatedProgress"]) {
         int progress = static_cast<int>(std::lround(std::clamp(self.estimatedProgress, 0.0, 1.0) * 100));
         emit_event(host.get(), NWV_EVENT_LOAD_PROGRESS, [NSString stringWithFormat:@"%d", progress]);
@@ -389,9 +388,9 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
     auto host = std::make_shared<Host>();
 
     run_on_main_sync(^{
-        host->parent = (__bridge NSView *)parent_view;
+        NSView *parent = (__bridge NSView *)parent_view;
 
-        NSRect frame = [host->parent bounds];
+        NSRect frame = parent.bounds;
         host->container = [[NSView alloc] initWithFrame:frame];
         host->container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
@@ -431,12 +430,12 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
         host->webview.UIDelegate = host->uiDelegate;
 
         [host->container addSubview:host->webview];
-        [host->parent addSubview:host->container];
-        for (NSString *keyPath in quick_observed_properties()) {
+        [parent addSubview:host->container];
+        for (NSString *keyPath in observed_properties()) {
             [host->webview addObserver:host->webview
                            forKeyPath:keyPath
                               options:0
-                              context:&quick_observation_context];
+                              context:&observation_context];
         }
     });
 
@@ -466,8 +465,8 @@ NWV_EXPORT void nwv_destroy(void *handle) {
         host->navigationDelegate.host = nullptr;
         host->uiDelegate.host = nullptr;
         host->scriptMessageHandler.host = nullptr;
-        for (NSString *keyPath in quick_observed_properties()) {
-            [host->webview removeObserver:host->webview forKeyPath:keyPath context:&quick_observation_context];
+        for (NSString *keyPath in observed_properties()) {
+            [host->webview removeObserver:host->webview forKeyPath:keyPath context:&observation_context];
         }
         host->webview.navigationDelegate = nil;
         host->webview.UIDelegate = nil;
@@ -479,7 +478,6 @@ NWV_EXPORT void nwv_destroy(void *handle) {
         host->dataStore = nil;
         host->userContentController = nil;
         host->container = nil;
-        host->parent = nil;
         host->navigationDelegate = nil;
         host->uiDelegate = nil;
         host->scriptMessageHandler = nil;
