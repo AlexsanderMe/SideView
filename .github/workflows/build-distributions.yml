@@ -99,6 +99,8 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         working-directory: ${{ runner.temp }}
         run: |
+          plugin=$(python -c 'from PySide6.QtCore import QLibraryInfo as I; print(I.path(I.LibraryPath.PluginsPath) + "/platforms/libqxcb.so")')
+          ldd -r "$plugin"
           xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' bash -e -c '
             openbox --sm-disable > "$RUNNER_TEMP/openbox.log" 2>&1 &
             wm=$!
