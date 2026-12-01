@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/AlexsanderMe/SideView/compare/v0.6.0...v0.6.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **quick:** keep WKWebView frame outputs live while covered ([#20](https://github.com/AlexsanderMe/SideView/issues/20)) ([586a067](https://github.com/AlexsanderMe/SideView/commit/586a067f175f7d5c27952ed6efa02d59e2515b53))
+
 ## [0.6.0](https://github.com/AlexsanderMe/SideView/compare/v0.5.0...v0.6.0) (2026-12-01)
 
 
