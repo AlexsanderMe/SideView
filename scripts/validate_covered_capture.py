@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import traceback
 from argparse import ArgumentParser
@@ -14,7 +15,7 @@ from threading import Thread
 
 import shiboken6
 from PySide6.QtCore import QByteArray, QObject, QPoint, QTimer, QUrl
-from PySide6.QtGui import QColor, QGuiApplication, QImage
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QWindow
 from PySide6.QtQml import QQmlApplicationEngine
 from validate_quick import _QuietHandler, wait_until
 
@@ -71,7 +72,7 @@ def matches(image: QImage, x: int, y: int, color: str) -> bool:
     )
 
 
-def verify(root, *, expect_unsupported: bool, check_screen: bool) -> None:
+def verify(root: QWindow, *, expect_unsupported: bool, check_screen: bool) -> None:
     browser = root.findChild(QObject, "browser")
 
     def ready() -> bool:
@@ -147,7 +148,11 @@ def verify(root, *, expect_unsupported: bool, check_screen: bool) -> None:
     wait_until(lambda: frame_is("#d94838"), "original output pixels")
     wait_until(lambda: screen_is("#d94838"), "original screen pixels")
     supported = browser.property("capabilities")["hiddenCapture"]
-    assert supported != expect_unsupported, f"hiddenCapture advertised {supported}"
+    expected = not expect_unsupported
+    assert supported == expected, (
+        f"{QGuiApplication.platformName()} advertised hiddenCapture={supported}; "
+        f"expected {expected}"
+    )
 
     counts = 0
     for iteration in range(2):
@@ -199,6 +204,12 @@ def main() -> int:
         help="also sample the real screen, which must show the test window unobstructed",
     )
     args = parser.parse_args(app.arguments()[1:])
+    if app.platformName() == "cocoa":
+        # Exercise the Cocoa candidate in this process while the production
+        # capability remains gated on native qualification.
+        os.environ["SIDEVIEW_EXPERIMENTAL_COCOA_HIDDEN_CAPTURE"] = (
+            "0" if args.expect_unsupported else "1"
+        )
     app.setQuitOnLastWindowClosed(False)
     register_types()
     with TemporaryDirectory(prefix="sideview-covered-", ignore_cleanup_errors=True) as directory:
@@ -236,7 +247,8 @@ def main() -> int:
 
                 QTimer.singleShot(0, run)
                 result = app.exec()
-                root.close()
+                if shiboken6.isValid(root):
+                    root.close()
             finally:
                 shiboken6.delete(engine)
                 app.processEvents()
