@@ -6,8 +6,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
 #include <memory>
 
 @interface NWVNavigationDelegate : NSObject <WKNavigationDelegate>
@@ -146,14 +144,6 @@ void resize_host(Host *host, int width, int height) {
     NSRect frame = NSMakeRect(0, 0, std::max(0, width), std::max(0, height));
     [host->container setFrame:frame];
     [host->webview setFrame:frame];
-}
-
-bool supports_hidden_projection() {
-    // Enable the candidate only in native qualification until the Cocoa run passes.
-    return [] {
-        const auto *value = std::getenv("SIDEVIEW_EXPERIMENTAL_COCOA_HIDDEN_CAPTURE");
-        return value && std::strcmp(value, "1") == 0;
-    }();
 }
 
 void set_quick_rendering(Host *host, bool render) {
@@ -745,18 +735,14 @@ NWV_EXPORT int nwv_quick_stop(void *handle) {
 }
 
 NWV_EXPORT int nwv_quick_supports_hidden_projection() {
-    return supports_hidden_projection();
+    return 1;
 }
 
 NWV_EXPORT void nwv_quick_set_visible(void *handle, int visible) {
     auto host = get_host(handle);
     if (host && !host->destroyed) {
         run_on_main_sync(^{
-            if (supports_hidden_projection()) {
-                set_quick_rendering(host.get(), visible != 0);
-            } else {
-                host->container.hidden = visible == 0;
-            }
+            set_quick_rendering(host.get(), visible != 0);
         });
     }
 }

@@ -153,9 +153,10 @@ output releases its demand, and other consumers keep their subscriptions.
 
 When `capabilities.hiddenCapture` is true, an active frame output or visible projection keeps the
 initialized browser rendering while its native child is covered or its QML
-item is hidden. This is supported with WebView2 on Windows. The source
-window must stay visible and the source item must remain instantiated.
-Other backends hold the last frame until the source is visible again.
+item is hidden. This is supported by WebView2 on Windows, WKWebView on macOS,
+and WebKitGTK on Linux with XCB. The source window must stay visible and the
+source item must remain instantiated. If the capability is unavailable, the
+output holds the last frame until the source is visible again.
 
 Keep the browser item alive and leave its viewport in place when drawing a
 QML drawer or menu over the browser.

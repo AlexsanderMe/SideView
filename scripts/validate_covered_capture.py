@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import traceback
 from argparse import ArgumentParser
@@ -257,12 +256,6 @@ def main() -> int:
         help="also sample the real screen, which must show the test window unobstructed",
     )
     args = parser.parse_args(app.arguments()[1:])
-    if app.platformName() == "cocoa":
-        # Exercise the Cocoa candidate in this process while the production
-        # capability remains gated on native qualification.
-        os.environ["SIDEVIEW_EXPERIMENTAL_COCOA_HIDDEN_CAPTURE"] = (
-            "0" if args.expect_unsupported else "1"
-        )
     app.setQuitOnLastWindowClosed(False)
     register_types()
     with TemporaryDirectory(prefix="sideview-covered-", ignore_cleanup_errors=True) as directory:
