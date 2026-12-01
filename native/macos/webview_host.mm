@@ -1,10 +1,13 @@
 #include "../native_webview.h"
 
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/CALayer.h>
 #import <WebKit/WebKit.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 
 @interface NWVNavigationDelegate : NSObject <WKNavigationDelegate>
@@ -23,10 +26,32 @@
 @property(nonatomic, assign) void *host;
 @end
 
+@interface NWVCaptureParkingView : NSView
+@end
+
+@implementation NWVCaptureParkingView
+
+- (NSView *)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+
+- (BOOL)isAccessibilityHidden {
+    return YES;
+}
+
+- (NSArray *)accessibilityChildren {
+    return @[];
+}
+
+@end
+
 namespace {
 
 struct Host : std::enable_shared_from_this<Host> {
+    __weak NSView *presentationParent = nil;
     NSView *container = nil;
+    NWVCaptureParkingView *captureParkingView = nil;
     NWVWebView *webview = nil;
     WKWebsiteDataStore *dataStore = nil;
     WKUserContentController *userContentController = nil;
@@ -121,6 +146,56 @@ void resize_host(Host *host, int width, int height) {
     NSRect frame = NSMakeRect(0, 0, std::max(0, width), std::max(0, height));
     [host->container setFrame:frame];
     [host->webview setFrame:frame];
+}
+
+bool supports_hidden_projection() {
+    // Enable the candidate only in native qualification until the Cocoa run passes.
+    return [] {
+        const auto *value = std::getenv("SIDEVIEW_EXPERIMENTAL_COCOA_HIDDEN_CAPTURE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+}
+
+void set_quick_rendering(Host *host, bool render) {
+    NSView *parent = host->presentationParent;
+    if (!render || !parent) {
+        host->container.hidden = YES;
+        [host->captureParkingView removeFromSuperview];
+        return;
+    }
+
+    if (![parent isHiddenOrHasHiddenAncestor]) {
+        if (host->container.superview != parent) {
+            [parent addSubview:host->container];
+            host->container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            host->container.frame = parent.bounds;
+            [host->captureParkingView removeFromSuperview];
+        }
+        host->container.hidden = NO;
+        return;
+    }
+
+    NSView *contentView = parent.window.contentView;
+    if (!contentView) {
+        host->container.hidden = YES;
+        return;
+    }
+
+    // Keep the WKWebView in the same NSWindow, outside Qt's hidden NSView.
+    // The parent clips the full viewport and has no mouse or accessibility target.
+    if (!host->captureParkingView) {
+        host->captureParkingView = [[NWVCaptureParkingView alloc] initWithFrame:NSZeroRect];
+        host->captureParkingView.wantsLayer = YES;
+        host->captureParkingView.layer.masksToBounds = YES;
+    }
+    if (host->captureParkingView.superview != contentView) {
+        [contentView addSubview:host->captureParkingView positioned:NSWindowBelow relativeTo:nil];
+    }
+    if (host->container.superview != host->captureParkingView) {
+        host->container.autoresizingMask = NSViewNotSizable;
+        [host->captureParkingView addSubview:host->container];
+    }
+    host->container.hidden = NO;
 }
 
 void run_on_main_sync(dispatch_block_t block) {
@@ -392,6 +467,7 @@ NWV_EXPORT void *nwv_create(void *parent_view, const nwv_options *options) {
 
     run_on_main_sync(^{
         NSView *parent = (__bridge NSView *)parent_view;
+        host->presentationParent = parent;
 
         NSRect frame = parent.bounds;
         host->container = [[NSView alloc] initWithFrame:frame];
@@ -477,6 +553,8 @@ NWV_EXPORT void nwv_destroy(void *handle) {
         [host->userContentController removeScriptMessageHandlerForName:@"nativeWebView"];
         [host->webview removeFromSuperview];
         [host->container removeFromSuperview];
+        [host->captureParkingView removeFromSuperview];
+        host->captureParkingView = nil;
         host->webview = nil;
         host->dataStore = nil;
         host->userContentController = nil;
@@ -666,11 +744,19 @@ NWV_EXPORT int nwv_quick_stop(void *handle) {
     return 1;
 }
 
+NWV_EXPORT int nwv_quick_supports_hidden_projection() {
+    return supports_hidden_projection();
+}
+
 NWV_EXPORT void nwv_quick_set_visible(void *handle, int visible) {
     auto host = get_host(handle);
     if (host && !host->destroyed) {
         run_on_main_sync(^{
-            host->container.hidden = visible == 0;
+            if (supports_hidden_projection()) {
+                set_quick_rendering(host.get(), visible != 0);
+            } else {
+                host->container.hidden = visible == 0;
+            }
         });
     }
 }
@@ -686,7 +772,9 @@ NWV_EXPORT int nwv_quick_focus(void *handle, int reason) {
     }
     __block BOOL accepted = NO;
     run_on_main_sync(^{
-        if (![host->webview isHiddenOrHasHiddenAncestor]) {
+        NSView *parent = host->presentationParent;
+        if (parent && host->container.superview == parent
+            && ![host->webview isHiddenOrHasHiddenAncestor]) {
             accepted = [host->webview.window makeFirstResponder:host->webview];
         }
     });

@@ -300,6 +300,38 @@ def test_destroyed_projection_source_is_cleared(app):
 
 
 @requires_quick_qml
+def test_nonvisual_outputs_share_capture_and_release_independently(load_browser, monkeypatch):
+    backend = _QuickBackend()
+    backend.supports_hidden_projection = True
+    _use_backend(monkeypatch, backend)
+    window, browser = load_browser()
+    outputs = [quick.SideViewFrameOutput(window) for _ in range(2)]
+    received = [[], []]
+    for output, frames in zip(outputs, received, strict=True):
+        output.frameChanged.connect(lambda frame, frames=frames: frames.append(frame.cacheKey()))
+        output.source = browser
+        output.active = True
+    _wait_for(lambda: len(backend.snapshots) == 1)
+    image = _encoded_frame("JPEG")
+    backend.finish_capture(backend.snapshots[-1], True, image, "")
+    _wait_for(lambda: all(any(frames) for frames in received))
+    assert received[0][-1] == received[1][-1]
+
+    outputs[0].active = False
+    count = len(received[0])
+    browser.overlayRequested = True
+    _wait_for(lambda: browser.overlayState in {"snapshot", "placeholder"})
+    assert not browser.nativeHostVisible
+    _wait_for(lambda: len(backend.snapshots) >= 2)
+    second_count = len(received[1])
+    backend.finish_capture(backend.snapshots[-1], True, image, "")
+    _wait_for(lambda: len(received[1]) > second_count)
+    assert len(received[0]) == count
+    shiboken6.delete(outputs[1])
+    _wait_for(lambda: browser.projectionMode == "inactive")
+
+
+@requires_quick_qml
 def test_validation_closes_window_and_engine_before_profile_cleanup(app, monkeypatch):
     from scripts import validate_quick
 

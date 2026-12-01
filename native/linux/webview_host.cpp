@@ -47,6 +47,8 @@ struct Host {
     void *capture_user_data = nullptr;
     uintptr_t native_view = 0;
     int references = 1;
+    bool quick = false;
+    bool quick_window_unmapped = false;
     bool context_menu_enabled = true;
     bool navigation_failed = false;
     bool script_handler_registered = false;
@@ -306,6 +308,16 @@ void on_webview_destroy(GtkWidget *widget, Host *host) {
 GdkFilterReturn on_plug_xevent(GdkXEvent *native_event, GdkEvent *, gpointer data) {
     const auto *event = static_cast<const XEvent *>(native_event);
     auto *host = static_cast<Host *>(data);
+    if (host->quick && event->type == UnmapNotify
+        && event->xunmap.window == host->native_view) {
+        host->quick_window_unmapped = true;
+        return GDK_FILTER_REMOVE;
+    }
+    if (host->quick_window_unmapped && event->type == MapNotify
+        && event->xmap.window == host->native_view) {
+        host->quick_window_unmapped = false;
+        return GDK_FILTER_REMOVE;
+    }
     if (event->type != DestroyNotify || event->xdestroywindow.window != host->native_view) {
         return GDK_FILTER_CONTINUE;
     }
@@ -696,6 +708,7 @@ Host *create_host(const nwv_options *options, bool show_immediately) {
     }
 
     auto *host = new Host();
+    host->quick = !show_immediately;
     host->session = acquire_session(options);
     if (!host->session) {
         delete host;
@@ -1001,10 +1014,17 @@ NWV_EXPORT int nwv_quick_stop(void *handle) {
     return 1;
 }
 
+NWV_EXPORT int nwv_quick_supports_hidden_projection() {
+    return 1;
+}
+
 NWV_EXPORT void nwv_quick_set_visible(void *handle, int visible) {
     auto *host = static_cast<Host *>(handle);
-    if (host && !host->destroyed && host->plug) {
-        gtk_widget_set_visible(host->plug, visible != 0);
+    if (host && !host->destroyed && host->plug && host->webview) {
+        if (visible && !gtk_widget_get_visible(host->plug)) {
+            gtk_widget_show(host->plug);
+        }
+        gtk_widget_set_visible(GTK_WIDGET(host->webview), visible != 0);
     }
 }
 

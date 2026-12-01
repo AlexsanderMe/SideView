@@ -9,20 +9,35 @@ from ._browser import QuickBrowser
 from ._frames import FrameItem, FrameProducer
 
 
-class SideViewProjection(FrameItem):
-    sourceChanged = Signal()
+class SideViewFrameOutput(QObject):
+    """GUI-thread subscription to the decoded frames of a SideView."""
 
-    def __init__(self, parent: QQuickItem | None = None) -> None:
+    sourceChanged = Signal()
+    activeChanged = Signal()
+    frameChanged = Signal(QImage, arguments=["frame"])
+
+    def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        self._active = False
         self._source: QuickBrowser | None = None
         self._source_producer: FrameProducer | None = None
         self._source_connections = []
         self._frame_connection = None
-        self._projection_window: QWindow | None = None
-        self._visibility_timer = QTimer(self, singleShot=True)
-        self._visibility_timer.timeout.connect(self._sync_demand)
-        self.visibleChanged.connect(self._sync_demand)
-        self.windowChanged.connect(self._projection_window_changed)
+
+    @Property(bool, notify=activeChanged)
+    def active(self) -> bool:
+        return self._active
+
+    @active.setter
+    def active(self, value: bool) -> None:
+        if self._active == value:
+            return
+        self._active = value
+        if self._source is not None:
+            self._source._set_projection_demand(self, value)
+        if value:
+            self._receive_frame(self._source_producer.latest if self._source_producer else QImage())
+        self.activeChanged.emit()
 
     @Property(QQuickItem, notify=sourceChanged)
     def source(self) -> QQuickItem | None:
@@ -31,7 +46,7 @@ class SideViewProjection(FrameItem):
     @source.setter
     def source(self, source: QuickBrowser | None) -> None:
         if source is not None and not isinstance(source, QuickBrowser):
-            raise TypeError("SideViewProjection.source must be a SideView.")
+            raise TypeError("source must be a SideView.")
         if source is self._source:
             return
         if self._source is not None:
@@ -45,8 +60,9 @@ class SideViewProjection(FrameItem):
                 source.ready.connect(self._sync_source),
                 source.destroyed.connect(self._source_destroyed),
             ]
+        if source is not None:
+            source._set_projection_demand(self, self._active)
         self._sync_source()
-        self._sync_demand()
         self.sourceChanged.emit()
 
     @Slot()
@@ -67,7 +83,35 @@ class SideViewProjection(FrameItem):
         self._frame_connection = (
             producer.frameChanged.connect(self._receive_frame) if producer is not None else None
         )
-        self.set_frame(producer.latest if producer is not None else QImage())
+        self._receive_frame(producer.latest if producer is not None else QImage())
+
+    @Slot(QImage)
+    def _receive_frame(self, frame: QImage) -> None:
+        if self._active:
+            self.frameChanged.emit(frame)
+
+
+class SideViewProjection(FrameItem):
+    sourceChanged = Signal()
+
+    def __init__(self, parent: QQuickItem | None = None) -> None:
+        super().__init__(parent)
+        self._output = SideViewFrameOutput(self)
+        self._output.sourceChanged.connect(self.sourceChanged)
+        self._output.frameChanged.connect(self._receive_frame)
+        self._projection_window: QWindow | None = None
+        self._visibility_timer = QTimer(self, singleShot=True)
+        self._visibility_timer.timeout.connect(self._sync_demand)
+        self.visibleChanged.connect(self._sync_demand)
+        self.windowChanged.connect(self._projection_window_changed)
+
+    @Property(QQuickItem, notify=sourceChanged)
+    def source(self) -> QQuickItem | None:
+        return self._output.source
+
+    @source.setter
+    def source(self, source: QuickBrowser | None) -> None:
+        self._output.source = source
 
     @Slot(QImage)
     def _receive_frame(self, frame: QImage) -> None:
@@ -96,17 +140,15 @@ class SideViewProjection(FrameItem):
     @Slot()
     def _sync_demand(self, *_args) -> None:
         window = self._projection_window
-        if self._source is not None:
-            active = bool(
-                window is not None
-                and shiboken6.isValid(window)
-                and window.isVisible()
-                and window.visibility() != QWindow.Visibility.Minimized
-                and self.isVisible()
-                and self.width() > 0
-                and self.height() > 0
-            )
-            self._source._set_projection_demand(self, active)
+        self._output.active = bool(
+            window is not None
+            and shiboken6.isValid(window)
+            and window.isVisible()
+            and window.visibility() != QWindow.Visibility.Minimized
+            and self.isVisible()
+            and self.width() > 0
+            and self.height() > 0
+        )
 
     def geometryChange(self, new: QRectF, old: QRectF) -> None:
         super().geometryChange(new, old)

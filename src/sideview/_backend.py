@@ -155,7 +155,10 @@ class NativeBackend:
 
     @property
     def supports_hidden_projection(self) -> bool:
-        return self.uses_native_stream
+        return self.uses_native_stream or (
+            self._quick_supports_hidden_projection is not None
+            and bool(self._quick_supports_hidden_projection())
+        )
 
     @property
     def supports_focus_traversal(self) -> bool:
@@ -495,6 +498,9 @@ class NativeBackend:
             "nwv_quick_eval_js",
             [pointer, integer, pointer, self._javascript_callback_type, pointer],
             integer,
+        )
+        self._quick_supports_hidden_projection = self._optional(
+            "nwv_quick_supports_hidden_projection", [], integer
         )
         self._quick_stop = self._optional("nwv_quick_stop", [pointer], integer)
         self._quick_set_visible = self._optional("nwv_quick_set_visible", [pointer, integer], None)
