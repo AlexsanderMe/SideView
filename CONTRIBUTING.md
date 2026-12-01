@@ -14,11 +14,11 @@ Conventional Commit consumed by Release Please.
 
 ## Local validation
 
-Install the Python development tools with the Python installation you use for
-the project:
+Install the Python development tools in your project environment. Use
+PySide6 6.8 or later to run the Qt Quick tests as well as the Widgets tests.
 
 ```bash
-python -m pip install "PySide6>=6.5" "pytest>=8,<10" "ruff>=0.12,<1" "build>=1.3,<2" "twine>=6,<7"
+python -m pip install "PySide6>=6.8" "pytest>=8,<10" "ruff>=0.12,<1" "build>=1.3,<2" "tomli>=1.1; python_version < '3.11'" "twine>=6,<8"
 ```
 
 Run the same code-quality checks used by CI:
@@ -28,6 +28,9 @@ python -m ruff check .
 python -m ruff format --check .
 python -m pytest
 ```
+
+See [Qt Quick platform validation](docs/quick/README.md#platform-validation)
+for the installed-package smoke test and its offscreen mode.
 
 Building a wheel also requires the native toolchain and platform dependencies
 described in the README. Building an sdist does not compile the native backend:

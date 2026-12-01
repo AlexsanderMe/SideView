@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.0](https://github.com/AlexsanderMe/SideView/compare/v0.4.1...v0.5.0) (2026-11-30)
+
+
+### Features
+
+* add native Qt Quick and QML support ([#16](https://github.com/AlexsanderMe/SideView/issues/16)) ([398bdc7](https://github.com/AlexsanderMe/SideView/commit/398bdc7eb1f799ba5e735edc1ab0a5e0f312075e))
+
+
+### Build System
+
+* **deps-dev:** update twine requirement from &lt;7,&gt;=6 to &gt;=6,&lt;8 in the python-build-and-development group ([#9](https://github.com/AlexsanderMe/SideView/issues/9)) ([d62266d](https://github.com/AlexsanderMe/SideView/commit/d62266df3b017397056b3d7c7f6b65c2886b76b8))
+* **deps:** bump actions/download-artifact from 8.0.1 to 8.0.2 ([#13](https://github.com/AlexsanderMe/SideView/issues/13)) ([962bfc8](https://github.com/AlexsanderMe/SideView/commit/962bfc8f3bb033c9f4d2967065f6aebc5e769d0b))
+* **deps:** bump actions/setup-python from 7.0.0 to 7.1.0 ([#14](https://github.com/AlexsanderMe/SideView/issues/14)) ([d1b16f9](https://github.com/AlexsanderMe/SideView/commit/d1b16f909a8bf466d5d938fcf5df47a0d7b11f7c))
+* **deps:** bump actions/upload-artifact from 7.0.1 to 7.0.2 ([#12](https://github.com/AlexsanderMe/SideView/issues/12)) ([9443e36](https://github.com/AlexsanderMe/SideView/commit/9443e36c244f2e8e850d4b7186b864e5f935b3a5))
+* **deps:** bump pypa/gh-action-pypi-publish from 1.14.1 to 1.14.2 ([#8](https://github.com/AlexsanderMe/SideView/issues/8)) ([3c600ba](https://github.com/AlexsanderMe/SideView/commit/3c600ba9e26ead255e5c38670a770a3c5e7df820))
+* **deps:** bump pypa/gh-action-pypi-publish from 1.14.2 to 1.14.3 ([#15](https://github.com/AlexsanderMe/SideView/issues/15)) ([70686b4](https://github.com/AlexsanderMe/SideView/commit/70686b440c6b493182d82437530925aee7bea387))
+
 ## [0.4.1](https://github.com/AlexsanderMe/SideView/compare/v0.4.0...v0.4.1) (2026-07-30)
 
 

@@ -1,13 +1,19 @@
 # SideView
 
-A lightweight native webview widget for PySide6 applications that need the operating
-system browser stack without bundling Qt WebEngine.
+A lightweight native webview for PySide6 applications using Qt Widgets or
+Qt Quick/QML. SideView uses the platform browser engine without bundling
+Qt WebEngine.
 
-The library exposes a normal `QWidget` subclass in Python and delegates rendering to:
+Qt Widgets applications use the Python `NativeWebView` widget. Qt Quick
+applications use the `SideView` and `SideViewProjection` QML types with
+PySide6 6.8 or later. See the guide for setup and the tested platforms.
+[Qt Quick integration guide](docs/quick/README.md)
 
-- Windows: Microsoft Edge WebView2, hosted inside the widget's native `HWND`.
-- macOS: `WKWebView`, hosted inside the widget's native `NSView`.
-- Linux: WebKitGTK 4.1, embedded into the Qt widget through an X11 foreign window.
+SideView delegates rendering to the native backend for each platform.
+
+- Windows uses Microsoft Edge WebView2 in a native `HWND`.
+- macOS uses `WKWebView` in an `NSView`.
+- Linux uses WebKitGTK 4.1 embedded through an X11 foreign window.
 
 This is intentionally not a full browser. It is a small embedded view for in-app navigation, OAuth/help pages, web dashboards, and video playback using codecs available through the operating system browser stack.
 
@@ -22,13 +28,14 @@ It also gives the host application control over browser-adjacent behavior that s
 
 ## Why not fork pywebview?
 
-`pywebview` is a window abstraction. Its backends are designed to own top-level windows and integrate with their own GUI loops. This library uses the opposite contract: PySide6 owns the application, and the native webview is a child of a Qt widget. That keeps focus, resizing, lifecycle, and application shutdown under Qt's control.
+`pywebview` is a window abstraction. Its backends are designed to own top-level windows and integrate with their own GUI loops. SideView embeds the native webview inside the application's Qt window. Qt controls focus, resizing, lifecycle, and application shutdown.
 
 ## Current status
 
 SideView is currently an alpha API. The repository provides:
 
 - Focused Python `NativeWebView` API.
+- QML browser, shared projections and snapshot-based overlay transitions.
 - Native library loader with clear platform errors.
 - Windows C++ backend using WebView2.
 - macOS Objective-C++ backend using WKWebView.

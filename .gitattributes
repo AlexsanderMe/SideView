@@ -4,6 +4,8 @@
 *.cpp text eol=lf
 *.mm text eol=lf
 *.py text eol=lf
+*.qml text eol=lf
+*.html text eol=lf
 *.md text eol=lf
 *.json text eol=lf
 *.toml text eol=lf

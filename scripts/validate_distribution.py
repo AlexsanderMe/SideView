@@ -6,35 +6,26 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
+from packaging.requirements import Requirement
 from packaging.utils import parse_sdist_filename, parse_wheel_filename
 
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
+with (Path(__file__).resolve().parents[1] / "pyproject.toml").open("rb") as config_file:
+    CONFIG = tomllib.load(config_file)
+
 PACKAGE = "sideview"
-PYTHON_FILES = {
-    "sideview/__init__.py",
-    "sideview/_backend.py",
-    "sideview/widget.py",
-    "sideview/py.typed",
-}
 SDIST_FILES = {
-    "CHANGELOG.md",
-    "CONTRIBUTING.md",
     "LICENSE",
     "README.md",
-    "SECURITY.md",
-    "native/CMakeLists.txt",
-    "native/linux/webview_host.cpp",
-    "native/macos/webview_host.mm",
-    "native/native_webview.h",
-    "native/win32/webview_host.cpp",
     "pyproject.toml",
-    "release-please-config.json",
-    "scripts/validate_distribution.py",
-    "scripts/validate_pull_request_title.py",
-    "scripts/validate_windows_native_bounds.py",
-    "src/sideview/__init__.py",
-    "src/sideview/_backend.py",
-    "src/sideview/widget.py",
-    "src/sideview/py.typed",
+    *CONFIG["tool"]["scikit-build"]["sdist"]["include"],
+}
+PACKAGE_FILES = {
+    name.removeprefix("src/") for name in SDIST_FILES if name.startswith(f"src/{PACKAGE}/")
 }
 NATIVE_FILES = {
     "windows": "sideview/sideview_native.dll",
@@ -42,9 +33,33 @@ NATIVE_FILES = {
 }
 
 
-def _metadata_name_and_version(data: bytes) -> tuple[str, str]:
-    metadata = BytesParser().parsebytes(data)
-    return str(metadata["Name"]), str(metadata["Version"])
+def _validate_metadata(path: Path, version: str, data: bytes) -> None:
+    metadata = BytesParser().parsebytes(data, headersonly=True)
+    if metadata["Name"] != PACKAGE or metadata["Version"] != version:
+        raise ValueError(
+            f"{path.name}: metadata mismatch ({metadata['Name']!r}, {metadata['Version']!r})"
+        )
+
+    if "quick" not in metadata.get_all("Provides-Extra", []):
+        raise ValueError(f"{path.name}: missing Quick extra in metadata")
+    project = CONFIG["project"]
+    expected = {
+        *(Requirement(entry) for entry in project["dependencies"]),
+        *(
+            Requirement(f"{entry}; extra == 'quick'")
+            for entry in project["optional-dependencies"]["quick"]
+        ),
+    }
+    requirements = {Requirement(entry) for entry in metadata.get_all("Requires-Dist", [])}
+    if missing := expected - requirements:
+        raise ValueError(
+            f"{path.name}: missing dependencies in metadata: {sorted(map(str, missing))}"
+        )
+
+
+def _is_native_binary(name: str) -> bool:
+    filename = PurePosixPath(name).name.lower()
+    return filename.endswith((".dll", ".dylib", ".pyd", ".so")) or ".so." in filename
 
 
 def _without_archive_root(name: str) -> str:
@@ -68,24 +83,23 @@ def validate_wheel(path: Path) -> None:
         raise ValueError(f"{path.name}: unsupported wheel platform tags: {sorted(platforms)}")
 
     with zipfile.ZipFile(path) as archive:
-        names = set(archive.namelist())
-        missing = (PYTHON_FILES | {native_file}) - names
+        entries = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
+        names = set(entries)
+        if len(names) != len(entries):
+            raise ValueError(f"{path.name}: contains duplicate wheel entries")
+        missing = (PACKAGE_FILES | {native_file}) - names
         if missing:
             raise ValueError(f"{path.name}: missing wheel files: {sorted(missing)}")
+        unexpected = {name for name in names if _is_native_binary(name)} - {native_file}
+        if unexpected:
+            raise ValueError(f"{path.name}: unexpected native binaries: {sorted(unexpected)}")
         if any("native_webview_widget" in name for name in names):
             raise ValueError(f"{path.name}: contains a legacy package or binary name")
 
         metadata_paths = [name for name in names if name.endswith(".dist-info/METADATA")]
         if len(metadata_paths) != 1:
             raise ValueError(f"{path.name}: expected exactly one METADATA file")
-        metadata_name, metadata_version = _metadata_name_and_version(
-            archive.read(metadata_paths[0])
-        )
-
-    if metadata_name != PACKAGE or metadata_version != str(version):
-        raise ValueError(
-            f"{path.name}: metadata mismatch ({metadata_name!r}, {metadata_version!r})"
-        )
+        _validate_metadata(path, str(version), archive.read(metadata_paths[0]))
 
 
 def validate_sdist(path: Path) -> None:
@@ -94,7 +108,7 @@ def validate_sdist(path: Path) -> None:
         raise ValueError(f"{path.name}: expected distribution name {PACKAGE!r}, got {name!r}")
 
     with tarfile.open(path, mode="r:gz") as archive:
-        members = {member.name for member in archive.getmembers() if member.isfile()}
+        members = {member.name for member in archive.getmembers() if not member.isdir()}
         names = {_without_archive_root(member) for member in members}
         missing = SDIST_FILES - names
         if missing:
@@ -105,8 +119,10 @@ def validate_sdist(path: Path) -> None:
             raise ValueError(f"{path.name}: source distribution contains Python cache files")
         if any(name.endswith((".pyc", ".pyo")) for name in names):
             raise ValueError(f"{path.name}: source distribution contains compiled Python files")
-        if any(name.endswith((".dll", ".dylib", ".so")) for name in names):
-            raise ValueError(f"{path.name}: source distribution contains native binaries")
+        if binaries := sorted(name for name in names if _is_native_binary(name)):
+            raise ValueError(
+                f"{path.name}: source distribution contains native binaries: {binaries}"
+            )
 
         metadata_paths = [name for name in members if name.endswith("/PKG-INFO")]
         if len(metadata_paths) != 1:
@@ -114,12 +130,7 @@ def validate_sdist(path: Path) -> None:
         extracted = archive.extractfile(metadata_paths[0])
         if extracted is None:
             raise ValueError(f"{path.name}: could not read PKG-INFO")
-        metadata_name, metadata_version = _metadata_name_and_version(extracted.read())
-
-    if metadata_name != PACKAGE or metadata_version != str(version):
-        raise ValueError(
-            f"{path.name}: metadata mismatch ({metadata_name!r}, {metadata_version!r})"
-        )
+        _validate_metadata(path, str(version), extracted.read())
 
 
 def discover_distributions(path: Path) -> list[Path]:
