@@ -52,7 +52,7 @@ jobs:
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
             libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-render-util0 \
-            libxcb-xinerama0 libxkbcommon-x11-0 libgl1-mesa-dri openbox xvfb xauth \
+            libxcb-shape0 libxcb-xinerama0 libxkbcommon-x11-0 libgl1-mesa-dri openbox xvfb xauth \
             pkg-config
 
       - name: Install build and test tools
@@ -99,8 +99,6 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         working-directory: ${{ runner.temp }}
         run: |
-          plugin=$(python -c 'from PySide6.QtCore import QLibraryInfo as I; print(I.path(I.LibraryPath.PluginsPath) + "/platforms/libqxcb.so")')
-          ldd -r "$plugin"
           xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' bash -e -c '
             openbox --sm-disable > "$RUNNER_TEMP/openbox.log" 2>&1 &
             wm=$!
