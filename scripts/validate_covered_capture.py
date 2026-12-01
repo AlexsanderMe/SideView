@@ -42,6 +42,7 @@ Window {
         projectionMaxFps: 15
     }
     Rectangle {
+        objectName: "operatorOverlay"
         anchors.fill: parent
         visible: browser.overlayState === "snapshot" || browser.overlayState === "placeholder"
         color: "#e6b831"
@@ -74,6 +75,7 @@ def matches(image: QImage, x: int, y: int, color: str) -> bool:
 
 def verify(root: QWindow, *, expect_unsupported: bool, check_screen: bool) -> None:
     browser = root.findChild(QObject, "browser")
+    overlay = root.findChild(QObject, "operatorOverlay")
 
     def ready() -> bool:
         assert browser.property("initializationState") != "error", browser.property("errorString")
@@ -81,6 +83,7 @@ def verify(root: QWindow, *, expect_unsupported: bool, check_screen: bool) -> No
 
     wait_until(ready, "initial document", timeout=35)
     host = browser.property("hostWindow")
+    assert host is not None, "no native child after the document loaded"
     host_id = host.winId()
     output = SideViewFrameOutput(root)
     frames = 0
@@ -120,21 +123,72 @@ def verify(root: QWindow, *, expect_unsupported: bool, check_screen: bool) -> No
         image = screen.grabWindow(0, offset.x(), offset.y(), 1, 1).toImage()
         return matches(image, 0, 0, color)
 
+    def same_host() -> bool:
+        return (
+            shiboken6.isValid(host)
+            and browser.property("hostWindow") is host
+            and host.winId() == host_id
+        )
+
     def covered() -> bool:
         return (
-            browser.property("overlayState") == "snapshot"
+            root.isVisible()
+            and same_host()
+            and browser.property("overlayState") in {"snapshot", "placeholder"}
+            and overlay.property("visible")
             and not browser.property("nativeHostVisible")
             and not host.isVisible()
         )
 
-    def repaint(color: str, repaint_count: int) -> None:
+    def restored() -> bool:
+        return (
+            root.isVisible()
+            and same_host()
+            and browser.property("overlayState") == "native"
+            and not overlay.property("visible")
+            and browser.property("nativeHostVisible")
+            and host.isVisible()
+        )
+
+    transitions = []
+
+    def record_state() -> None:
+        state = (
+            browser.property("overlayState"),
+            browser.property("nativeHostVisible"),
+            host.isVisible() if shiboken6.isValid(host) else None,
+        )
+        if not transitions or state != transitions[-1]:
+            transitions.append(state)
+
+    browser.overlayStateChanged.connect(record_state)
+    browser.nativeHostVisibleChanged.connect(record_state)
+    host.visibleChanged.connect(record_state)
+
+    def wait_for_state(predicate, description: str) -> None:
+        try:
+            wait_until(predicate, description)
+        except AssertionError as error:
+            raise AssertionError(
+                f"{error}. (overlayState, nativeHostVisible, child visible)={transitions!r}, "
+                f"overlay visible={overlay.property('visible')}, same host={same_host()}, "
+                f"root visible={root.isVisible()}, mode={browser.property('projectionMode')}, "
+                f"projection errors={failures!r}"
+            ) from error
+
+    def repaint(color: str, repaint_count: int, *, under_cover: bool = False) -> None:
         before = frames
+        presentation = covered if under_cover else restored
+        description = f"new {color} frame under cover" if under_cover else f"new {color} frame"
+
+        def new_frame() -> bool:
+            assert presentation(), "host changed presentation while waiting for new pixels"
+            return frames > before and frame_is(color)
+
+        assert presentation()
         evaluate(f"window.repaint({json.dumps(color)}); true")
         try:
-            wait_until(
-                lambda: frames > before and frame_is(color),
-                f"new {color} frame under cover" if covered() else f"new {color} frame",
-            )
+            wait_for_state(new_frame, description)
         except AssertionError as error:
             visibility, count = evaluate("[document.visibilityState, window.repaints]")
             raise AssertionError(
@@ -154,17 +208,20 @@ def verify(root: QWindow, *, expect_unsupported: bool, check_screen: bool) -> No
         f"expected {expected}"
     )
 
+    wait_for_state(restored, "initial native presentation")
     counts = 0
     for iteration in range(2):
+        transitions.clear()
+        record_state()
         browser.setProperty("overlayRequested", True)
-        wait_until(covered, "snapshot and hidden native child")
-        assert root.isVisible() and host.winId() == host_id
+        wait_for_state(covered, "covered overlay and hidden native child")
+        print(f"Overlay cycle {iteration + 1} covered via {browser.property('overlayState')}.")
         wait_until(lambda: screen_is("#e6b831"), "operator overlay pixels")
         if supported:
             for color in ("#295cc5", "#45a857", "#b73583"):
                 counts += 1
-                repaint(color, counts)
-                assert covered() and root.isVisible() and host.winId() == host_id
+                repaint(color, counts, under_cover=True)
+                assert covered()
                 assert screen_is("#e6b831"), "native browser leaked through the overlay"
             output.active = False
             wait_until(
@@ -174,17 +231,13 @@ def verify(root: QWindow, *, expect_unsupported: bool, check_screen: bool) -> No
             assert covered()
             output.active = True
             counts += 1
-            repaint("#245a56", counts)
+            repaint("#245a56", counts, under_cover=True)
             assert covered()
         else:
             assert browser.property("projectionMode") == "inactive"
 
         browser.setProperty("overlayRequested", False)
-        wait_until(
-            lambda: host.isVisible() and browser.property("overlayState") == "native",
-            "restored native browser",
-        )
-        assert host.winId() == host_id
+        wait_for_state(restored, "restored native presentation on the same host")
         color = "#ce642a" if iteration == 0 else "#97369d"
         counts += 1
         repaint(color, counts)
