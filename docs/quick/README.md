@@ -133,7 +133,25 @@ production is paused.
 projections. Projections are visual previews. Interact with the web page
 in the source view.
 
-When `capabilities.hiddenCapture` is true, a visible projection keeps the
+For an encoder or other nonvisual consumer, create a `SideViewFrameOutput`
+on the GUI thread. It shares the same decoded frames and limits as the visual
+projections. The type is available in Python and in the SideView QML module.
+
+```python
+from sideview.quick import SideViewFrameOutput
+
+output = SideViewFrameOutput(parent)
+output.frameChanged.connect(consume_image)
+output.source = browser
+output.active = True
+```
+
+`frameChanged(QImage)` delivers the current image on activation if available.
+A null image invalidates the previous frame. Keep the GUI-thread callback short.
+Set `active = False` to stop deliveries. Replacing the source or destroying the
+output releases its demand, and other consumers keep their subscriptions.
+
+When `capabilities.hiddenCapture` is true, an active frame output or visible projection keeps the
 initialized browser rendering while its native child is covered or its QML
 item is hidden. This is supported with WebView2 on Windows. The source
 window must stay visible and the source item must remain instantiated.

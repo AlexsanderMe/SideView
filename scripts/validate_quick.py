@@ -18,7 +18,7 @@ from PySide6.QtCore import QByteArray, QEventLoop, QObject, QTimer, QUrl
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QWindow
 from PySide6.QtQml import QQmlApplicationEngine
 
-from sideview.quick import register_types
+from sideview.quick import SideViewFrameOutput, register_types
 
 QML = b"""
 import QtQuick
@@ -293,15 +293,15 @@ def run(root: QWindow) -> None:
         wait_until(lambda: ready() and navigations, "recreated native browser")
         assert evaluate("location.pathname") == "/index.html"
 
-    if hidden_capture:
-        navigations = []
-        browser.navigationFinished.connect(navigations.append)
-        static_url = browser.property("url")
-        static_url.setQuery("static")
-        root.setProperty("showPreviews", True)
-        browser.setProperty("url", static_url)
-        wait_until(lambda: static_url in navigations, "navigation to static test page")
+    navigations = []
+    browser.navigationFinished.connect(navigations.append)
+    static_url = browser.property("url")
+    static_url.setQuery("static")
+    root.setProperty("showPreviews", hidden_capture)
+    browser.setProperty("url", static_url)
+    wait_until(lambda: static_url in navigations, "navigation to static test page")
 
+    if hidden_capture:
         wait_until(lambda: preview_has_color("#d68139"), "initial static frame")
         root.setProperty("showBrowser", False)
         wait_until(lambda: not browser.property("hostWindow").isVisible(), "hidden static page")
@@ -310,6 +310,30 @@ def run(root: QWindow) -> None:
             wait_until(partial(preview_has_color, color), "single repaint of the hidden page")
         root.setProperty("showBrowser", True)
         wait_until(lambda: browser.property("hostWindow").isVisible(), "restored static page")
+
+    # A nonvisual consumer has its own lifetime and needs no projection window.
+    root.setProperty("showPreviews", False)
+    output = SideViewFrameOutput(root)
+    latest = QImage()
+
+    def receive(image: QImage) -> None:
+        nonlocal latest
+        latest = image
+
+    output.frameChanged.connect(receive)
+    output.source = browser
+    output.active = True
+    evaluate('document.body.style.background = "#2470ce"')
+    wait_until(lambda: matches_color(latest, "#2470ce"), "external consumer pixels")
+    if hidden_capture:
+        browser.setProperty("overlayRequested", True)
+        wait_until(lambda: not browser.property("nativeHostVisible"), "covered operator view")
+        evaluate('document.body.style.background = "#a5326e"')
+        wait_until(lambda: matches_color(latest, "#a5326e"), "new external pixels under overlay")
+        browser.setProperty("overlayRequested", False)
+        wait_until(lambda: browser.property("nativeHostVisible"), "restored operator view")
+    output.active = False
+    wait_until(lambda: browser.property("projectionMode") == "inactive", "external output stopped")
 
     # Closing immediately after request submission exercises callback invalidation.
     assert browser.runJavaScript("1 + 2")
