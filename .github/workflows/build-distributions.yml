@@ -103,6 +103,7 @@ jobs:
             openbox --sm-disable > "$RUNNER_TEMP/openbox.log" 2>&1 &
             wm=$!
             trap "kill $wm 2>/dev/null || true" EXIT
+            python -u "$GITHUB_WORKSPACE/scripts/validate_covered_capture.py" --check-screen
             python -u "$GITHUB_WORKSPACE/scripts/validate_quick.py"
           '
 
@@ -284,7 +285,9 @@ jobs:
         env:
           QT_QPA_PLATFORM: cocoa
         working-directory: ${{ runner.temp }}
-        run: python -u "$GITHUB_WORKSPACE/scripts/validate_quick.py"
+        run: |
+          python -u "$GITHUB_WORKSPACE/scripts/validate_covered_capture.py"
+          python -u "$GITHUB_WORKSPACE/scripts/validate_quick.py"
 
       - name: Upload macOS wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

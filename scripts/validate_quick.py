@@ -374,8 +374,10 @@ def validate(app: QGuiApplication, *, expect_unavailable: bool) -> int:
                     if not roots:
                         return 1
                     root = roots[0]
+                    verified = False
 
                     def verify() -> None:
+                        nonlocal verified
                         try:
                             if expect_unavailable:
                                 verify_unavailable(root)
@@ -385,13 +387,15 @@ def validate(app: QGuiApplication, *, expect_unavailable: bool) -> int:
                             traceback.print_exc()
                             app.exit(1)
                         else:
+                            verified = True
                             app.quit()
 
                     QTimer.singleShot(0, verify)
                     try:
-                        result = app.exec()
+                        result = app.exec() or int(not verified)
                     finally:
-                        root.close()
+                        if shiboken6.isValid(root):
+                            root.close()
                 finally:
                     shiboken6.delete(engine)
                     app.processEvents()
