@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.0](https://github.com/AlexsanderMe/SideView/compare/v0.5.0...v0.6.0) (2026-12-01)
+
+
+### Features
+
+* **quick:** expose live browser frames to nonvisual consumers ([#18](https://github.com/AlexsanderMe/SideView/issues/18)) ([a9acb20](https://github.com/AlexsanderMe/SideView/commit/a9acb209ca20586709133b958188284bb77d721d))
+
+
+### Build System
+
+* **deps-dev:** bump scikit-build-core from 1.0.3 to 1.1.0 in the python-build-and-development group ([#11](https://github.com/AlexsanderMe/SideView/issues/11)) ([b68868d](https://github.com/AlexsanderMe/SideView/commit/b68868d51001725118cf1d5060510a43c36f8a74))
+
 ## [0.5.0](https://github.com/AlexsanderMe/SideView/compare/v0.4.1...v0.5.0) (2026-11-30)
 
 
