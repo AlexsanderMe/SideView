@@ -96,6 +96,9 @@ class BrowserController(QtCore.QObject):
     initializationFailed = QtCore.Signal(str)
     moveFocusRequested = QtCore.Signal(str)
     javaScriptFinished = QtCore.Signal(int, bool, str)
+    siteCookiesCleared = QtCore.Signal(int)
+    siteCookiesFailed = QtCore.Signal(int, str)
+    reloadRequested = QtCore.Signal(bool)
 
     def __init__(
         self,
@@ -123,6 +126,8 @@ class BrowserController(QtCore.QObject):
         self._pending_stream: tuple[bool, bytes, str] | None = None
         self.zoom_request_handler: Callable[[float], None] | None = None
         self._pending_url = url
+        self._current_url = ""
+        self._site_cookie_requests: set[int] = set()
         self._pending_html = html
         self._pending_base_url: str | None = None
         self._pending_cookies: list[NativeCookie] = []
@@ -244,9 +249,17 @@ class BrowserController(QtCore.QObject):
     def detach(self, detach_host: Callable[[], None] | None = None) -> None:
         self._generation += 1
         self._pending_stream = None
+        self._current_url = ""
+        requests, self._site_cookie_requests = self._site_cookie_requests, set()
+        if self._quick_mode:
+            self._zoom_factor = 1.0
         self._created = False
         self._native_ready = False
         self._lifetime.close(detach_host)
+        for request_id in requests:
+            if self._disposed:
+                break
+            self.siteCookiesFailed.emit(request_id, "The browser surface was destroyed.")
 
     def dispose(self, detach_host: Callable[[], None] | None = None) -> None:
         if not self._disposed:
@@ -327,6 +340,11 @@ class BrowserController(QtCore.QObject):
         self._require_created()
         self._backend.reload(self._handle)
 
+    def set_reload_shortcuts_enabled(self, enabled: bool) -> None:
+        self._require_created()
+        if not self._backend.set_reload_shortcuts_enabled(self._handle, enabled):
+            raise NativeWebViewError("Failed to update native reload shortcuts.")
+
     def go_back(self) -> None:
         self._require_created()
         self._backend.go_back(self._handle)
@@ -363,7 +381,7 @@ class BrowserController(QtCore.QObject):
             raise NativeWebViewError("Failed to update devtools setting.")
 
     def set_zoom_factor(self, factor: float) -> None:
-        factor = self._validated_zoom_factor(factor)
+        factor = self.validated_zoom_factor(factor)
         if not self._created or not self._native_ready:
             self._pending_zoom_factor = factor
             self._zoom_factor = factor
@@ -490,6 +508,19 @@ class BrowserController(QtCore.QObject):
         if not self._backend.clear_cookies(self._handle):
             raise NativeWebViewError("Failed to clear cookies.")
 
+    def clear_site_cookies(self) -> int:
+        if not self._native_ready:
+            raise NativeWebViewError("The browser is not ready to clear site cookies.")
+        # A requested navigation may still be pending or redirect to another host.
+        url = QtCore.QUrl(self._current_url, QtCore.QUrl.ParsingMode.StrictMode)
+        if not url.isValid() or url.scheme() not in {"http", "https"} or not url.host():
+            raise NativeWebViewError("Clearing site cookies requires a current HTTP or HTTPS URL.")
+        request_id = self._new_request_id()
+        if not self._backend.clear_site_cookies(self._handle, self._current_url, request_id):
+            raise NativeWebViewError("Failed to start clearing site cookies.")
+        self._site_cookie_requests.add(request_id)
+        return request_id
+
     def can_go_back(self) -> bool:
         return self._created and self._backend.can_go_back(self._handle)
 
@@ -499,6 +530,7 @@ class BrowserController(QtCore.QObject):
     def _emit_native_event(self, event_type: int, message: str) -> None:
         if (
             self._backend.uses_foreign_window
+            and not self._quick_mode
             and event_type
             in {
                 NativeBackend.EVENT_ZOOM_FACTOR_CHANGED,
@@ -557,7 +589,25 @@ class BrowserController(QtCore.QObject):
             if self._native_ready or not self._quick_mode:
                 self.navigationFailed.emit(message)
         elif event_type == NativeBackend.EVENT_URL_CHANGED:
+            self._current_url = message
             self.sourceChanged.emit(message)
+        elif event_type in {
+            NativeBackend.EVENT_SITE_COOKIES_CLEARED,
+            NativeBackend.EVENT_SITE_COOKIES_FAILED,
+        }:
+            if not (1 <= len(message) <= 10 and message.isascii() and message.isdecimal()):
+                return
+            request_id = int(message)
+            if request_id not in self._site_cookie_requests:
+                return
+            self._site_cookie_requests.remove(request_id)
+            if event_type == NativeBackend.EVENT_SITE_COOKIES_CLEARED:
+                self.siteCookiesCleared.emit(request_id)
+            else:
+                self.siteCookiesFailed.emit(request_id, "Failed to clear site cookies.")
+        elif event_type == NativeBackend.EVENT_RELOAD_REQUESTED:
+            if message in {"reload", "clear-site"}:
+                self.reloadRequested.emit(message == "clear-site")
         elif event_type == NativeBackend.EVENT_HISTORY_CHANGED:
             self.historyChanged.emit()
         elif event_type == NativeBackend.EVENT_LOAD_PROGRESS:
@@ -578,7 +628,7 @@ class BrowserController(QtCore.QObject):
             self._handle_script_message(message)
         elif event_type == NativeBackend.EVENT_ZOOM_FACTOR_CHANGED:
             try:
-                factor = self._validated_zoom_factor(float(message))
+                factor = self.validated_zoom_factor(message)
             except (TypeError, ValueError):
                 return
             changed = not math.isclose(
@@ -592,7 +642,7 @@ class BrowserController(QtCore.QObject):
                 self.zoomFactorChanged.emit(factor)
         elif event_type == NativeBackend.EVENT_ZOOM_FACTOR_REQUESTED:
             try:
-                factor = self._validated_zoom_factor(float(message))
+                factor = self.validated_zoom_factor(message)
             except (TypeError, ValueError):
                 return
             if not math.isclose(
@@ -670,7 +720,7 @@ class BrowserController(QtCore.QObject):
             self.contextMenuRequested.emit(payload)
 
     @staticmethod
-    def _validated_zoom_factor(factor: float) -> float:
+    def validated_zoom_factor(factor: float | str) -> float:
         factor = float(factor)
         if not math.isfinite(factor) or not MIN_ZOOM_FACTOR <= factor <= MAX_ZOOM_FACTOR:
             raise ValueError(

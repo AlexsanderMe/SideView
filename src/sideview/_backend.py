@@ -101,6 +101,9 @@ class NativeBackend:
     EVENT_LOAD_PROGRESS = 13
     EVENT_INIT_FAILED = 14
     EVENT_MOVE_FOCUS_REQUESTED = 15
+    EVENT_SITE_COOKIES_CLEARED = 16
+    EVENT_SITE_COOKIES_FAILED = 17
+    EVENT_RELOAD_REQUESTED = 18
 
     def __init__(self) -> None:
         self._system = platform.system()
@@ -295,6 +298,12 @@ class NativeBackend:
     def reload(self, handle: int) -> bool:
         return bool(self._lib.nwv_reload(ctypes.c_void_p(handle)))
 
+    def set_reload_shortcuts_enabled(self, handle: int, enabled: bool) -> bool:
+        return bool(
+            self._set_reload_shortcuts_enabled
+            and self._set_reload_shortcuts_enabled(handle, int(enabled))
+        )
+
     def go_back(self, handle: int) -> bool:
         return bool(self._lib.nwv_go_back(ctypes.c_void_p(handle)))
 
@@ -330,11 +339,7 @@ class NativeBackend:
             if c_callback is not None:
                 callback(result_id, bool(success), self._decode_message(message_ptr))
 
-        value = (
-            ctypes.c_wchar_p(script)
-            if self._system == "Windows"
-            else ctypes.c_char_p(script.encode("utf-8"))
-        )
+        value = self._text_pointer(script)
         c_callback = self._javascript_callback_type(complete)
         self._javascript_callbacks[key] = c_callback
         if self._quick_eval_js(handle, request_id, value, c_callback, None):
@@ -400,6 +405,12 @@ class NativeBackend:
 
     def clear_cookies(self, handle: int) -> bool:
         return bool(self._lib.nwv_clear_cookies(ctypes.c_void_p(handle)))
+
+    def clear_site_cookies(self, handle: int, url: str, request_id: int) -> bool:
+        return bool(
+            self._clear_site_cookies
+            and self._clear_site_cookies(handle, self._text_pointer(url), request_id)
+        )
 
     def can_go_back(self, handle: int) -> bool:
         return bool(self._lib.nwv_can_go_back(ctypes.c_void_p(handle)))
@@ -493,6 +504,12 @@ class NativeBackend:
 
         pointer = ctypes.c_void_p
         integer = ctypes.c_int
+        self._clear_site_cookies = self._optional(
+            "nwv_clear_site_cookies", [pointer, pointer, integer], integer
+        )
+        self._set_reload_shortcuts_enabled = self._optional(
+            "nwv_set_reload_shortcuts_enabled", [pointer, integer], integer
+        )
         self._quick_create = self._optional("nwv_quick_create", [pointer], pointer)
         self._quick_eval_js = self._optional(
             "nwv_quick_eval_js",
@@ -638,13 +655,10 @@ class NativeBackend:
             return ctypes.wstring_at(message_ptr)
         return ctypes.string_at(message_ptr).decode("utf-8", errors="replace")
 
-    def _call_text(self, function_name: str, handle: int, text: str) -> bool:
+    def _text_pointer(self, text: str) -> ctypes.c_wchar_p | ctypes.c_char_p:
         if self._system == "Windows":
-            value = ctypes.c_wchar_p(text)
-        else:
-            value = ctypes.c_char_p(text.encode("utf-8"))
-        result = getattr(self._lib, function_name)(
-            ctypes.c_void_p(handle),
-            ctypes.cast(value, ctypes.c_void_p),
-        )
-        return bool(result)
+            return ctypes.c_wchar_p(text)
+        return ctypes.c_char_p(text.encode("utf-8"))
+
+    def _call_text(self, function_name: str, handle: int, text: str) -> bool:
+        return bool(getattr(self._lib, function_name)(handle, self._text_pointer(text)))

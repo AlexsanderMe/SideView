@@ -1,5 +1,8 @@
 import ctypes
+from unittest.mock import Mock
 from weakref import ref
+
+import pytest
 
 from sideview._backend import NativeBackend
 from sideview._controller import BrowserController
@@ -24,6 +27,48 @@ class _Backend:
 
     def destroy(self, _handle):
         pass
+
+
+@pytest.mark.parametrize("system", ["Windows", "Darwin", "Linux"])
+def test_scoped_cookie_and_reload_bindings(monkeypatch, tmp_path, system):
+    library = Mock()
+    calls = []
+    pointer, integer = ctypes.c_void_p, ctypes.c_int
+
+    @ctypes.CFUNCTYPE(integer, pointer, pointer, integer)
+    def clear(handle, url, request):
+        if system == "Windows":
+            text = ctypes.wstring_at(url)
+        else:
+            text = ctypes.string_at(url).decode("utf-8")
+        calls.append((handle, text, request))
+        return 1
+
+    @ctypes.CFUNCTYPE(integer, pointer, integer)
+    def shortcuts(handle, enabled):
+        calls.append((handle, enabled))
+        return 1
+
+    library.nwv_clear_site_cookies = clear
+    library.nwv_set_reload_shortcuts_enabled = shortcuts
+    monkeypatch.setattr(NativeBackend, "_resolve_library", lambda self: tmp_path / "native-library")
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: library)
+    monkeypatch.setattr("sideview._backend.platform.system", lambda: system)
+    backend = NativeBackend()
+    handle = 2**33 + 1 if ctypes.sizeof(pointer) == 8 else 7
+    url = "https://example.com/café"
+    assert backend.clear_site_cookies(handle, url, 42)
+    assert backend.set_reload_shortcuts_enabled(handle, True)
+    assert calls == [(handle, url, 42), (handle, 1)]
+
+    del library.nwv_clear_site_cookies
+    del library.nwv_set_reload_shortcuts_enabled
+    backend = NativeBackend()
+    assert not backend.clear_site_cookies(handle, url, 43)
+    assert not backend.set_reload_shortcuts_enabled(handle, True)
+    library.nwv_clear_cookies.assert_not_called()
+    assert backend.clear_cookies(handle)
+    library.nwv_clear_cookies.assert_called_once()
 
 
 def test_native_policy_dispatch_survives_handle_destruction(monkeypatch, tmp_path):

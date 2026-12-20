@@ -74,6 +74,8 @@ struct Host {
     EventRegistrationToken source_changed_token {};
     EventRegistrationToken history_changed_token {};
     EventRegistrationToken move_focus_requested_token {};
+    EventRegistrationToken reload_token {};
+    bool reload_shortcuts_enabled = false;
     EventRegistrationToken frame_stream_token {};
     std::wstring requested_screencast;
     uint64_t frame_stream_generation = 0;
@@ -708,6 +710,34 @@ bool encode_crop_png(
     return true;
 }
 
+bool attach_reload_shortcuts(const std::shared_ptr<Host> &host) {
+    return SUCCEEDED(host->controller->add_AcceleratorKeyPressed(
+        Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
+            [weak_host = std::weak_ptr<Host>(host)](
+                ICoreWebView2Controller *, ICoreWebView2AcceleratorKeyPressedEventArgs *args
+            ) -> HRESULT {
+                auto host = weak_host.lock();
+                UINT key = 0;
+                COREWEBVIEW2_KEY_EVENT_KIND kind {};
+                COREWEBVIEW2_PHYSICAL_KEY_STATUS status {};
+                if (!host || host->destroyed || !host->reload_shortcuts_enabled || !host->callback
+                    || !args || FAILED(args->get_VirtualKey(&key)) || key != VK_F5
+                    || FAILED(args->get_KeyEventKind(&kind)) || kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    || FAILED(args->get_PhysicalKeyStatus(&status)) || status.IsMenuKeyDown
+                    || ((GetKeyState(VK_SHIFT) | GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000)) {
+                    return S_OK;
+                }
+                const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (SUCCEEDED(args->put_Handled(TRUE)) && !status.WasKeyDown) {
+                    emit_event(host.get(), NWV_EVENT_RELOAD_REQUESTED, control ? L"clear-site" : L"reload");
+                }
+                return S_OK;
+            }
+        ).Get(),
+        &host->reload_token
+    ));
+}
+
 void attach_events(const std::shared_ptr<Host> &host) {
     const std::weak_ptr<Host> weak_host = host;
     host->controller->add_MoveFocusRequested(
@@ -907,6 +937,63 @@ void attach_events(const std::shared_ptr<Host> &host) {
     );
 }
 
+void complete_site_cookies(Host *host, int request_id, bool success) {
+    emit_event(host, success ? NWV_EVENT_SITE_COOKIES_CLEARED : NWV_EVENT_SITE_COOKIES_FAILED,
+               std::to_wstring(request_id).c_str());
+}
+
+bool verify_site_cookies(
+    const std::shared_ptr<Host> &host, const std::wstring &url, int request_id, bool allow_recheck
+) {
+    ComPtr<ICoreWebView2CookieManager> manager;
+    if (FAILED(host->webview2->get_CookieManager(&manager)) || !manager) {
+        return false;
+    }
+    return SUCCEEDED(manager->GetCookies(
+        url.c_str(),
+        Callback<ICoreWebView2GetCookiesCompletedHandler>(
+            [weak_host = std::weak_ptr<Host>(host), url, request_id, allow_recheck](
+                HRESULT status, ICoreWebView2CookieList *remaining
+            ) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!host || host->destroyed) {
+                    return S_OK;
+                }
+                UINT count = 0;
+                const bool valid = SUCCEEDED(status) && remaining && SUCCEEDED(remaining->get_Count(&count));
+                // DeleteCookie may still be resolving its targets during the first
+                // read. Cross one more cookie-manager round trip without deleting
+                // again, so cookies created in the meantime are never targeted.
+                if (valid && count && allow_recheck && verify_site_cookies(host, url, request_id, false)) {
+                    return S_OK;
+                }
+                complete_site_cookies(host.get(), request_id, valid && count == 0);
+                return S_OK;
+            }
+        ).Get()
+    ));
+}
+
+bool delete_site_cookies(
+    const std::shared_ptr<Host> &host, const std::wstring &url, int request_id,
+    ICoreWebView2CookieList *cookies, UINT count
+) {
+    ComPtr<ICoreWebView2CookieManager> manager;
+    if (FAILED(host->webview2->get_CookieManager(&manager)) || !manager) {
+        return false;
+    }
+    bool success = true;
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<ICoreWebView2Cookie> cookie;
+        if (FAILED(cookies->GetValueAtIndex(i, &cookie)) || !cookie
+            || FAILED(manager->DeleteCookie(cookie.Get()))) {
+            success = false;
+        }
+    }
+
+    return success && verify_site_cookies(host, url, request_id, true);
+}
+
 } // namespace
 
 extern "C" {
@@ -1054,6 +1141,9 @@ NWV_EXPORT void nwv_destroy(void *handle) {
     }
 
     if (host->controller) {
+        if (host->reload_shortcuts_enabled) {
+            host->controller->remove_AcceleratorKeyPressed(host->reload_token);
+        }
         host->controller->remove_MoveFocusRequested(host->move_focus_requested_token);
         host->controller->remove_ZoomFactorChanged(host->zoom_factor_changed_token);
         host->controller->Close();
@@ -1139,6 +1229,23 @@ NWV_EXPORT int nwv_set_html(void *handle, const void *html, const void *) {
         return 0;
     }
     return SUCCEEDED(host_handle->host->webview->NavigateToString(as_wide(html))) ? 1 : 0;
+}
+
+NWV_EXPORT int nwv_set_reload_shortcuts_enabled(void *handle, int enabled) {
+    auto *host_handle = static_cast<HostHandle *>(handle);
+    if (!host_handle || host_handle->host->destroyed || !host_handle->host->controller) {
+        return 0;
+    }
+    auto host = host_handle->host;
+    if (host->reload_shortcuts_enabled != (enabled != 0)) {
+        const bool changed = enabled ? attach_reload_shortcuts(host)
+                                     : SUCCEEDED(host->controller->remove_AcceleratorKeyPressed(host->reload_token));
+        if (!changed) {
+            return 0;
+        }
+    }
+    host->reload_shortcuts_enabled = enabled != 0;
+    return 1;
 }
 
 NWV_EXPORT int nwv_reload(void *handle) {
@@ -1496,6 +1603,55 @@ NWV_EXPORT int nwv_clear_cookies(void *handle) {
     }
 
     return SUCCEEDED(cookie_manager->DeleteAllCookies()) ? 1 : 0;
+}
+
+NWV_EXPORT int nwv_clear_site_cookies(void *handle, const void *url, int request_id) {
+    auto *host_handle = static_cast<HostHandle *>(handle);
+    if (!host_handle || !url || request_id <= 0) {
+        return 0;
+    }
+    auto host = host_handle->host;
+    if (host->destroyed || !host->callback || !host->webview2) {
+        return 0;
+    }
+
+    LPWSTR source = nullptr;
+    const HRESULT result = host->webview->get_Source(&source);
+    const std::wstring current = source ? source : L"";
+    CoTaskMemFree(source);
+    // WebView2 canonicalizes HTTP(S) sources. Never pass an empty URI,
+    // which would select every cookie in the profile.
+    if (FAILED(result) || current != as_wide(url)
+        || (current.rfind(L"https://", 0) != 0 && current.rfind(L"http://", 0) != 0)) {
+        return 0;
+    }
+
+    ComPtr<ICoreWebView2CookieManager> manager;
+    if (FAILED(host->webview2->get_CookieManager(&manager)) || !manager) {
+        return 0;
+    }
+    return SUCCEEDED(manager->GetCookies(
+        current.c_str(),
+        Callback<ICoreWebView2GetCookiesCompletedHandler>(
+            [weak_host = std::weak_ptr<Host>(host), current, request_id](
+                HRESULT status, ICoreWebView2CookieList *cookies
+            ) -> HRESULT {
+                auto host = weak_host.lock();
+                if (!host || host->destroyed) {
+                    return S_OK;
+                }
+                UINT count = 0;
+                if (FAILED(status) || !cookies || FAILED(cookies->get_Count(&count))) {
+                    complete_site_cookies(host.get(), request_id, false);
+                } else if (count == 0) {
+                    complete_site_cookies(host.get(), request_id, true);
+                } else if (!delete_site_cookies(host, current, request_id, cookies, count)) {
+                    complete_site_cookies(host.get(), request_id, false);
+                }
+                return S_OK;
+            }
+        ).Get()
+    ));
 }
 
 NWV_EXPORT int nwv_can_go_back(void *handle) {
