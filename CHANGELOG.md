@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/AlexsanderMe/SideView/compare/v0.6.1...v0.7.0) (2026-12-20)
+
+
+### Features
+
+* **quick:** expose native browser controls and overlay snapshots ([#24](https://github.com/AlexsanderMe/SideView/issues/24)) ([f414718](https://github.com/AlexsanderMe/SideView/commit/f4147182fec70b7a8714c8bc0ec4e0369d4c9a6a))
+
 ## [0.6.1](https://github.com/AlexsanderMe/SideView/compare/v0.6.0...v0.6.1) (2026-12-01)
 
 
