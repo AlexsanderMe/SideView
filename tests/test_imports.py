@@ -15,11 +15,11 @@ def test_zoom_factor_validation():
 
     from sideview._controller import BrowserController
 
-    assert BrowserController._validated_zoom_factor(1.25) == 1.25
+    assert BrowserController.validated_zoom_factor(1.25) == 1.25
     with pytest.raises(ValueError):
-        BrowserController._validated_zoom_factor(0.1)
+        BrowserController.validated_zoom_factor(0.1)
     with pytest.raises(ValueError):
-        BrowserController._validated_zoom_factor(float("nan"))
+        BrowserController.validated_zoom_factor(float("nan"))
 
 
 def test_platform_library_resolution(monkeypatch, tmp_path):

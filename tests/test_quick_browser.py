@@ -35,9 +35,14 @@ class _QuickBackend:
         self.snapshots = []
         self.captures = []
         self.scripts = {}
+        self.document_scripts = []
+        self.zoom = []
+        self.shortcuts = []
+        self.cookie_requests = []
 
     def create_for_quick(self, parent, _options, callback):
         self.parents.append(parent)
+        self.notify = callback
         callback(NativeBackend.EVENT_READY, "")
         return len(self.parents)
 
@@ -47,7 +52,24 @@ class _QuickBackend:
     def set_capture_callback(self, _handle, callback):
         self.finish_capture = callback
 
-    def add_document_script(self, _handle, _script):
+    def add_document_script(self, handle, script):
+        self.document_scripts.append((handle, script))
+        return True
+
+    def navigate(self, _handle, _url):
+        self.scripts_at_navigation = list(self.document_scripts)
+        return True
+
+    def set_zoom_factor(self, handle, factor):
+        self.zoom.append((handle, factor))
+        return True
+
+    def set_reload_shortcuts_enabled(self, handle, enabled):
+        self.shortcuts.append((handle, enabled))
+        return True
+
+    def clear_site_cookies(self, handle, url, request):
+        self.cookie_requests.append((handle, url, request))
         return True
 
     def quick_parent_moved(self, _handle):
@@ -111,17 +133,20 @@ def load_browser(app):
     quick.register_types()
     engine = QtQml.QQmlApplicationEngine()
 
-    def load():
-        engine.loadData(b"""
+    def load(properties=b""):
+        engine.loadData(
+            b"""
             import QtQuick
             import SideView
             Window {
                 visible: true
                 width: 200
                 height: 150
-                SideView { objectName: "browser"; anchors.fill: parent }
+                SideView { objectName: "browser"; anchors.fill: parent; %s }
             }
-        """)
+        """
+            % properties
+        )
         assert engine.rootObjects()
         window = engine.rootObjects()[0]
         browser = window.findChild(QuickBrowser, "browser")
@@ -166,6 +191,7 @@ def test_qml_reports_unavailable_host_and_recovers_from_overlay(load_browser, mo
     assert browser.hostWindow is None
     assert browser.runJavaScript("42") == 0
     assert browser.captureFrame() == 0
+    assert browser.clearSiteCookies() == 0
 
     browser.overlayRequested = True
     assert browser.overlayState == "placeholder"
@@ -177,13 +203,17 @@ def test_qml_reports_unavailable_host_and_recovers_from_overlay(load_browser, mo
 def test_overlay_cancellation_and_capture_timeout_keep_browser_reusable(load_browser, monkeypatch):
     backend = _QuickBackend()
     _use_backend(monkeypatch, backend)
-    _, browser = load_browser()
+    _, browser = load_browser(
+        b'property var frozen: overlayState === "snapshot" ? snapshotImage() : null'
+    )
     _wait_for(lambda: browser.initializationState == "ready")
     host = browser.hostWindow
     _wait_for(host.isVisible)
+    assert browser.snapshotImage().isNull()
 
     browser.overlayRequested = True
     assert browser.overlayState == "preparing"
+    assert browser.snapshotImage().isNull()
     _wait_for(lambda: len(backend.snapshots) == 1)
     browser.overlayRequested = False
     assert browser.overlayState == "native"
@@ -196,6 +226,7 @@ def test_overlay_cancellation_and_capture_timeout_keep_browser_reusable(load_bro
     assert browser.overlayState == "preparing"
     assert host.isVisible()
     _wait_for(lambda: browser.overlayState == "placeholder")
+    assert browser.snapshotImage().isNull()
     assert not host.isVisible()
     browser.overlayRequested = False
     _wait_for(host.isVisible)
@@ -207,8 +238,14 @@ def test_overlay_cancellation_and_capture_timeout_keep_browser_reusable(load_bro
     backend.finish_capture(backend.snapshots[-1], True, frame, "")
     _wait_for(lambda: browser.overlayState == "snapshot")
     assert not host.isVisible()
+    frozen = browser.property("frozen")
+    assert frozen == QtGui.QImage.fromData(frame)
+    assert frozen.cacheKey() == browser.snapshotImage().cacheKey()
+    frozen.fill(QtGui.QColor("red"))
+    assert browser.snapshotImage() == QtGui.QImage.fromData(frame)
     browser.overlayRequested = False
     _wait_for(lambda: browser.overlayState == "native" and host.isVisible())
+    assert browser.snapshotImage().isNull()
     assert browser.hostWindow is host
     assert backend.destroyed == []
 
@@ -251,6 +288,167 @@ def test_quick_requests_finish_once_when_surface_is_destroyed(app, load_browser,
     backend.scripts[abandoned_script](abandoned_script, True, "43")
     app.processEvents()
     assert len(captures) == len(scripts) == 2
+
+
+@requires_quick_qml
+def test_qml_controls_and_document_script_survive_recreation(app, load_browser, monkeypatch):
+    backend = _QuickBackend()
+    _use_backend(monkeypatch, backend)
+    _, browser = load_browser(b"""
+        url: "https://example.com/"
+        zoomFactor: 1.25
+        reloadShortcutsEnabled: true
+        documentScript: "window.nativeWebView.postMessage('ready')"
+        property string received
+        onScriptMessageReceived: message => received = message
+        property var reloads: []
+        onReloadRequested: clearSite => reloads.push(clearSite)
+    """)
+    _wait_for(lambda: browser.initializationState == "ready")
+    assert backend.zoom == [(1, 1.25)]
+    assert backend.shortcuts == [(1, True)]
+    assert backend.scripts_at_navigation[-1] == (1, browser.documentScript)
+    backend.notify(NativeBackend.EVENT_SCRIPT_MESSAGE, "ready")
+    for message in ("reload", "clear-site", "unknown"):
+        backend.notify(NativeBackend.EVENT_RELOAD_REQUESTED, message)
+    app.processEvents()
+    assert browser.property("received") == "ready"
+    assert browser.property("reloads").toVariant() == [False, True]
+
+    changes = []
+    browser.zoomFactorChanged.connect(lambda: changes.append(browser.zoomFactor))
+    browser.zoomFactor = 1.5
+    browser.zoomFactor = 1.5
+    backend.notify(NativeBackend.EVENT_ZOOM_FACTOR_CHANGED, "1.500000")
+    backend.notify(NativeBackend.EVENT_ZOOM_FACTOR_CHANGED, "1.75")
+    backend.notify(NativeBackend.EVENT_ZOOM_FACTOR_REQUESTED, "2")
+    app.processEvents()
+    assert changes == [1.5, 1.75, 2.0]
+    assert backend.zoom[1:] == [(1, 1.5), (1, 2.0)]
+    browser.zoomFactor = float("nan")
+    assert browser.zoomFactor == 2.0 and browser.errorString
+
+    host = browser.hostWindow
+    host.destroy()
+    host.show()
+    _wait_for(lambda: browser.initializationState == "ready")
+    assert backend.zoom[-1] == (2, 2.0)
+    assert backend.shortcuts[-1] == (2, True)
+    assert backend.document_scripts.count((2, browser.documentScript)) == 1
+    browser.reloadShortcutsEnabled = False
+    assert backend.shortcuts[-1] == (2, False)
+    backend.notify(NativeBackend.EVENT_RELOAD_REQUESTED, "clear-site")
+    app.processEvents()
+    assert browser.property("reloads").toVariant() == [False, True]
+
+
+@requires_quick_qml
+def test_rejected_controls_keep_applied_values(app, load_browser, monkeypatch):
+    class Backend(_QuickBackend):
+        def set_zoom_factor(self, _handle, _factor):
+            return False
+
+        def get_zoom_factor(self, _handle):
+            return 1.0
+
+        def set_reload_shortcuts_enabled(self, _handle, _enabled):
+            return False
+
+    backend = Backend()
+    _use_backend(monkeypatch, backend)
+    _, browser = load_browser(b"zoomFactor: 1.5; reloadShortcutsEnabled: true")
+    _wait_for(lambda: browser.initializationState == "ready")
+    assert browser.zoomFactor == 1.0 and not browser.reloadShortcutsEnabled
+    assert browser.errorString
+
+    browser.zoomFactor = 1.25
+    browser.reloadShortcutsEnabled = True
+    errors = []
+    browser.errorStringChanged.connect(lambda: errors.append(browser.errorString))
+    backend.notify(NativeBackend.EVENT_ZOOM_FACTOR_REQUESTED, "2")
+    app.processEvents()
+    assert errors and errors[-1]
+    assert browser.zoomFactor == 1.0 and not browser.reloadShortcutsEnabled
+
+
+@requires_quick_qml
+def test_site_cookies_only_target_confirmed_web_urls(app, load_browser, monkeypatch):
+    backend = _QuickBackend()
+    _use_backend(monkeypatch, backend)
+    _, browser = load_browser(b'url: "https://pending.example/"')
+    _wait_for(lambda: browser.initializationState == "ready")
+    assert browser.clearSiteCookies() == 0
+    for url in ("about:blank", "file:///tmp/page", "https:///missing", "http://bad host/"):
+        backend.notify(NativeBackend.EVENT_URL_CHANGED, url)
+        app.processEvents()
+        assert browser.clearSiteCookies() == 0 and browser.errorString
+    assert not backend.cookie_requests
+
+    url = "https://example.com:8443/path%20name?q=1"
+    backend.notify(NativeBackend.EVENT_URL_CHANGED, url)
+    app.processEvents()
+    browser.url = QtCore.QUrl("https://other.example/")
+    cleared, failed = [], []
+    browser.siteCookiesCleared.connect(cleared.append)
+    browser.siteCookiesFailed.connect(lambda *args: failed.append(args))
+    first = browser.clearSiteCookies()
+    second = browser.clearSiteCookies()
+    assert first > 0 and second > 0 and first != second
+    assert backend.cookie_requests == [(1, url, first), (1, url, second)]
+    for malformed in ("", "-1", "1_0", str(first) + "x", "9" * 5000, str(second + 1)):
+        backend.notify(NativeBackend.EVENT_SITE_COOKIES_CLEARED, malformed)
+    app.processEvents()
+    assert not cleared and not failed
+    backend.notify(NativeBackend.EVENT_SITE_COOKIES_FAILED, str(second))
+    backend.notify(NativeBackend.EVENT_SITE_COOKIES_CLEARED, str(first))
+    backend.notify(NativeBackend.EVENT_SITE_COOKIES_FAILED, str(first))
+    app.processEvents()
+    assert cleared == [first]
+    assert len(failed) == 1 and failed[0][0] == second and failed[0][1]
+
+
+@requires_quick_qml
+def test_site_cookie_completion_is_queued_and_bound_to_surface(app, load_browser, monkeypatch):
+    class Backend(_QuickBackend):
+        accept = False
+
+        def clear_site_cookies(self, _handle, _url, request):
+            self.notify(NativeBackend.EVENT_SITE_COOKIES_CLEARED, str(request))
+            return self.accept
+
+    backend = Backend()
+    _use_backend(monkeypatch, backend)
+    _, browser = load_browser()
+    _wait_for(lambda: browser.initializationState == "ready")
+    backend.notify(NativeBackend.EVENT_URL_CHANGED, "http://localhost:8080/")
+    app.processEvents()
+    cleared, failed = [], []
+    browser.siteCookiesCleared.connect(cleared.append)
+    browser.siteCookiesFailed.connect(lambda *args: failed.append(args))
+    assert browser.clearSiteCookies() == 0 and browser.errorString
+    backend.accept = True
+    accepted = browser.clearSiteCookies()
+    assert accepted > 0 and not cleared
+    app.processEvents()
+    assert cleared == [accepted] and not failed
+
+    old_callback = backend.notify
+    abandoned = browser.clearSiteCookies()
+    browser.hostWindow.destroy()
+    old_callback(NativeBackend.EVENT_SITE_COOKIES_CLEARED, str(abandoned))
+    app.processEvents()
+    assert cleared == [accepted]
+    assert len(failed) == 1 and failed[0][0] == abandoned and failed[0][1]
+
+    browser.hostWindow.show()
+    _wait_for(lambda: browser.initializationState == "ready")
+    assert browser.clearSiteCookies() == 0
+    backend.notify(NativeBackend.EVENT_URL_CHANGED, "https://new.example/")
+    app.processEvents()
+    assert browser.clearSiteCookies() > 0
+    browser.release()
+    app.processEvents()
+    assert cleared == [accepted] and len(failed) == 1
 
 
 @requires_quick_qml
@@ -313,19 +511,23 @@ def test_nonvisual_outputs_share_capture_and_release_independently(load_browser,
         output.active = True
     _wait_for(lambda: len(backend.snapshots) == 1)
     image = _encoded_frame("JPEG")
+    browser.overlayRequested = True
     backend.finish_capture(backend.snapshots[-1], True, image, "")
     _wait_for(lambda: all(any(frames) for frames in received))
     assert received[0][-1] == received[1][-1]
 
     outputs[0].active = False
     count = len(received[0])
-    browser.overlayRequested = True
-    _wait_for(lambda: browser.overlayState in {"snapshot", "placeholder"})
+    _wait_for(lambda: browser.overlayState == "snapshot")
+    frozen = browser.snapshotImage()
+    assert not frozen.isNull()
     assert not browser.nativeHostVisible
     _wait_for(lambda: len(backend.snapshots) >= 2)
     second_count = len(received[1])
     backend.finish_capture(backend.snapshots[-1], True, image, "")
     _wait_for(lambda: len(received[1]) > second_count)
+    assert received[1][-1] != frozen.cacheKey()
+    assert browser.snapshotImage().cacheKey() == frozen.cacheKey()
     assert len(received[0]) == count
     shiboken6.delete(outputs[1])
     _wait_for(lambda: browser.projectionMode == "inactive")

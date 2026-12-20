@@ -40,6 +40,12 @@ class QuickBrowser(QQuickItem):
     capabilitiesChanged = Signal()
     sessionIdChanged = Signal()
     sessionDataRootChanged = Signal()
+    documentScriptChanged = Signal()
+    zoomFactorChanged = Signal(float, arguments=["factor"])
+    reloadShortcutsEnabledChanged = Signal()
+    reloadRequested = Signal(bool, arguments=["clearSite"])
+    siteCookiesCleared = Signal(int, arguments=["requestId"])
+    siteCookiesFailed = Signal(int, str, arguments=["requestId", "error"])
     navigationStarted = Signal(QUrl, arguments=["url"])
     navigationFinished = Signal(QUrl, arguments=["url"])
     navigationFailed = Signal(str, arguments=["error"])
@@ -84,6 +90,9 @@ class QuickBrowser(QQuickItem):
         self._error = ""
         self._session_id = ""
         self._session_data_root = ""
+        self._document_script = ""
+        self._zoom_factor = 1.0
+        self._reload_shortcuts_enabled = False
         self._projection_enabled = True
         self._projection_fps = 15
         self._projection_width = 1280
@@ -182,6 +191,68 @@ class QuickBrowser(QQuickItem):
             self._session_data_root = value
             self.sessionDataRootChanged.emit()
 
+    @Property(str, notify=documentScriptChanged)
+    def documentScript(self) -> str:
+        return self._document_script
+
+    @documentScript.setter
+    def documentScript(self, value: str) -> None:
+        if self._controller is None and value != self._document_script:
+            self._document_script = value
+            self.documentScriptChanged.emit()
+
+    @Property(float, notify=zoomFactorChanged)
+    def zoomFactor(self) -> float:
+        return self._zoom_factor
+
+    @zoomFactor.setter
+    def zoomFactor(self, value: float) -> None:
+        if value != self._zoom_factor:
+            self._apply_zoom_factor(value)
+
+    def _apply_zoom_factor(self, value: float) -> None:
+        try:
+            if self._controller is not None and self._controller.native_ready:
+                self._controller.set_zoom_factor(value)
+            else:
+                value = BrowserController.validated_zoom_factor(value)
+        except ValueError as exc:
+            self._set_error(str(exc))
+            return
+        except NativeWebViewError as exc:
+            self._update_zoom_factor(self._controller.zoom_factor())
+            self._set_error(str(exc))
+            return
+        self._update_zoom_factor(value)
+
+    @Slot(float)
+    def _update_zoom_factor(self, factor: float) -> None:
+        if self._zoom_factor != factor:
+            self._zoom_factor = factor
+            self.zoomFactorChanged.emit(factor)
+
+    @Property(bool, notify=reloadShortcutsEnabledChanged)
+    def reloadShortcutsEnabled(self) -> bool:
+        return self._reload_shortcuts_enabled
+
+    @reloadShortcutsEnabled.setter
+    def reloadShortcutsEnabled(self, value: bool) -> None:
+        if value == self._reload_shortcuts_enabled:
+            return
+        if self._controller is not None and self._controller.native_ready:
+            try:
+                self._controller.set_reload_shortcuts_enabled(value)
+            except NativeWebViewError as exc:
+                self._set_error(str(exc))
+                return
+        self._reload_shortcuts_enabled = value
+        self.reloadShortcutsEnabledChanged.emit()
+
+    @Slot(bool)
+    def _reload_requested(self, clear_site: bool) -> None:
+        if self._reload_shortcuts_enabled:
+            self.reloadRequested.emit(clear_site)
+
     @Property(bool, notify=projectionSettingsChanged)
     def projectionEnabled(self) -> bool:
         return self._projection_enabled
@@ -256,6 +327,18 @@ class QuickBrowser(QQuickItem):
     def overlayState(self) -> str:
         return self._overlay_state
 
+    @Slot(result=QImage)
+    def snapshotImage(self) -> QImage:
+        """Return the frozen overlay frame with implicit sharing, or a null image."""
+        snapshot = self._snapshot_item
+        if (
+            self._overlay_state == "snapshot"
+            and snapshot is not None
+            and shiboken6.isValid(snapshot)
+        ):
+            return snapshot.frame
+        return QImage()
+
     @Property(QObject, notify=hostWindowChanged)
     def hostWindow(self) -> QWindow | None:
         return self._host_window
@@ -295,6 +378,17 @@ class QuickBrowser(QQuickItem):
     def stop(self) -> None:
         if self._state == "ready":
             self._call(self._controller.stop)
+
+    @Slot(result=int)
+    def clearSiteCookies(self) -> int:
+        if self._state != "ready":
+            self._set_error("The browser is not ready to clear site cookies.")
+            return 0
+        try:
+            return self._controller.clear_site_cookies()
+        except NativeWebViewError as exc:
+            self._set_error(str(exc))
+            return 0
 
     @Slot(result=int)
     def captureFrame(self) -> int:
@@ -469,12 +563,15 @@ class QuickBrowser(QQuickItem):
         except NativeWebViewError as exc:
             self._initialization_failed(str(exc))
             return False
+        scripts = (MESSAGE_BRIDGE_SCRIPT,)
+        if self._document_script:
+            scripts += (self._document_script,)
         controller = BrowserController(
             backend,
             self,
             session_id=self._session_id,
             session_data_root=self._session_data_root or None,
-            document_scripts=(MESSAGE_BRIDGE_SCRIPT,),
+            document_scripts=scripts,
         )
         self._controller = controller
         controller.ready.connect(self._ready)
@@ -487,6 +584,11 @@ class QuickBrowser(QQuickItem):
         controller.navigationFinished.connect(self._navigation_finished)
         controller.navigationFailed.connect(self._navigation_failed)
         controller.scriptMessageReceived.connect(self.scriptMessageReceived)
+        controller.zoomFactorChanged.connect(self._update_zoom_factor)
+        controller.zoom_request_handler = self._apply_zoom_factor
+        controller.reloadRequested.connect(self._reload_requested)
+        controller.siteCookiesCleared.connect(self.siteCookiesCleared)
+        controller.siteCookiesFailed.connect(self.siteCookiesFailed)
         controller.newWindowRequested.connect(self.newWindowRequested)
         controller.downloadRequested.connect(self.downloadRequested)
         controller.moveFocusRequested.connect(self._move_focus)
@@ -591,8 +693,19 @@ class QuickBrowser(QQuickItem):
 
     @Slot()
     def _ready(self) -> None:
-        self._set_state("ready")
         self._set_error("")
+        if self._zoom_factor != 1.0:
+            self._apply_zoom_factor(self._zoom_factor)
+        if self._reload_shortcuts_enabled:
+            try:
+                self._controller.set_reload_shortcuts_enabled(True)
+            except NativeWebViewError as exc:
+                self._reload_shortcuts_enabled = False
+                self.reloadShortcutsEnabledChanged.emit()
+                self._set_error(str(exc))
+        if not self._controller.native_ready:
+            return
+        self._set_state("ready")
         self._queued_url = QUrl()
         self._sync_projection_activity()
         self._refresh_history()
@@ -840,7 +953,11 @@ class QuickBrowser(QQuickItem):
     def _set_state(self, state: str) -> None:
         if self._state != state:
             self._state = state
-            self.setActiveFocusOnTab(state == "ready" and self._controller.supports_focus_traversal)
+            traversal = state == "ready" and self._controller.supports_focus_traversal
+            # Qt rejects removing an active focus item from the tab chain.
+            if not traversal and self.hasActiveFocus():
+                self.setFocus(False)
+            self.setActiveFocusOnTab(traversal)
             self.initializationStateChanged.emit()
             self.capabilitiesChanged.emit()
 

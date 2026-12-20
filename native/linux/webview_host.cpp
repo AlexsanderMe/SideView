@@ -48,6 +48,8 @@ struct Host {
     uintptr_t native_view = 0;
     int references = 1;
     bool quick = false;
+    bool reload_shortcuts_enabled = false;
+    bool reload_key_down = false;
     bool quick_window_unmapped = false;
     bool context_menu_enabled = true;
     bool navigation_failed = false;
@@ -192,6 +194,16 @@ gboolean on_scroll_event(GtkWidget *, GdkEventScroll *event, Host *host) {
 
 gboolean on_key_press_event(GtkWidget *, GdkEventKey *event, Host *host) {
     HostGuard guard(host);
+    if (event->keyval == GDK_KEY_F5 && host->reload_shortcuts_enabled && host->callback) {
+        const auto modifiers = event->state & (gtk_accelerator_get_default_mod_mask() | GDK_MOD4_MASK);
+        if (modifiers == 0 || modifiers == GDK_CONTROL_MASK) {
+            if (!host->reload_key_down) {
+                host->reload_key_down = true;
+                emit_event(host, NWV_EVENT_RELOAD_REQUESTED, modifiers ? "clear-site" : "reload");
+            }
+            return TRUE;
+        }
+    }
     if (!(event->state & GDK_CONTROL_MASK)) {
         return FALSE;
     }
@@ -214,6 +226,19 @@ gboolean on_key_press_event(GtkWidget *, GdkEventKey *event, Host *host) {
         default:
             return FALSE;
     }
+}
+
+gboolean on_key_release_event(GtkWidget *, GdkEventKey *event, Host *host) {
+    if (event->keyval != GDK_KEY_F5 || !host->reload_key_down) {
+        return FALSE;
+    }
+    host->reload_key_down = false;
+    return TRUE;
+}
+
+gboolean on_focus_out_event(GtkWidget *, GdkEventFocus *, Host *host) {
+    host->reload_key_down = false;
+    return FALSE;
 }
 
 bool initialize_gtk() {
@@ -536,6 +561,60 @@ void release_session(Session *session) {
     delete session;
 }
 
+struct SiteCookieRequest {
+    HostGuard guard;
+    Session *session;
+    int request_id;
+    unsigned pending = 1; // The lookup owns one slot until all deletes have been submitted.
+    bool success = true;
+
+    SiteCookieRequest(Host *host, int id) : guard(host), session(host->session), request_id(id) {
+        ++session->references;
+    }
+
+    ~SiteCookieRequest() {
+        release_session(session);
+    }
+
+    void finish_one() {
+        if (--pending) {
+            return;
+        }
+        Host *host = guard.host;
+        const auto event = success && host->webview ? NWV_EVENT_SITE_COOKIES_CLEARED : NWV_EVENT_SITE_COOKIES_FAILED;
+        emit_event(host, event, std::to_string(request_id).c_str());
+        delete this;
+    }
+};
+
+void finish_cookie_delete(GObject *source, GAsyncResult *result, gpointer data) {
+    auto *request = static_cast<SiteCookieRequest *>(data);
+    if (!webkit_cookie_manager_delete_cookie_finish(WEBKIT_COOKIE_MANAGER(source), result, nullptr)) {
+        request->success = false;
+    }
+    request->finish_one();
+}
+
+void finish_site_cookie_lookup(GObject *source, GAsyncResult *result, gpointer data) {
+    auto *request = static_cast<SiteCookieRequest *>(data);
+    Host *host = request->guard.host;
+    auto *manager = WEBKIT_COOKIE_MANAGER(source);
+    GError *error = nullptr;
+    GList *cookies = webkit_cookie_manager_get_cookies_finish(manager, result, &error);
+    request->success = !error && !host->destroyed && host->webview;
+    g_clear_error(&error);
+    if (request->success) {
+        for (GList *item = cookies; item; item = item->next) {
+            ++request->pending;
+            webkit_cookie_manager_delete_cookie(
+                manager, static_cast<SoupCookie *>(item->data), host->cancellable, finish_cookie_delete, request
+            );
+        }
+    }
+    g_list_free_full(cookies, [](gpointer cookie) { soup_cookie_free(static_cast<SoupCookie *>(cookie)); });
+    request->finish_one();
+}
+
 SoupCookie *create_cookie(const nwv_cookie *cookie) {
     if (!cookie) {
         return nullptr;
@@ -778,13 +857,17 @@ Host *create_host(const nwv_options *options, bool show_immediately) {
     g_signal_connect(host->webview, "notify::zoom-level", G_CALLBACK(on_zoom_changed), host);
     g_signal_connect(host->webview, "scroll-event", G_CALLBACK(on_scroll_event), host);
     g_signal_connect(host->webview, "key-press-event", G_CALLBACK(on_key_press_event), host);
+    if (host->quick) {
+        g_signal_connect(host->webview, "key-release-event", G_CALLBACK(on_key_release_event), host);
+        g_signal_connect(host->webview, "focus-out-event", G_CALLBACK(on_focus_out_event), host);
+    }
     g_signal_connect(host->webview, "decide-policy", G_CALLBACK(on_decide_policy), host);
     g_signal_connect(host->webview, "context-menu", G_CALLBACK(on_context_menu), host);
 
     gtk_container_add(GTK_CONTAINER(host->plug), GTK_WIDGET(host->webview));
     gtk_widget_add_events(
         GTK_WIDGET(host->webview),
-        GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK | GDK_KEY_PRESS_MASK
+        GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK | GDK_KEY_PRESS_MASK | (host->quick ? GDK_KEY_RELEASE_MASK : 0)
     );
     gtk_widget_set_can_focus(GTK_WIDGET(host->webview), TRUE);
     gtk_window_set_default_size(GTK_WINDOW(host->plug), 1, 1);
@@ -936,6 +1019,18 @@ NWV_EXPORT int nwv_set_html(void *handle, const void *html, const void *base_url
         return 0;
     }
     webkit_web_view_load_html(host->webview, value, as_utf8(base_url));
+    return 1;
+}
+
+NWV_EXPORT int nwv_set_reload_shortcuts_enabled(void *handle, int enabled) {
+    auto *host = static_cast<Host *>(handle);
+    if (!host || host->destroyed || !host->quick || !host->webview) {
+        return 0;
+    }
+    host->reload_shortcuts_enabled = enabled != 0;
+    if (!enabled) {
+        host->reload_key_down = false;
+    }
     return 1;
 }
 
@@ -1136,6 +1231,28 @@ NWV_EXPORT int nwv_clear_cookies(void *handle) {
         return 0;
     }
     webkit_cookie_manager_delete_all_cookies(host->session->cookie_manager);
+    return 1;
+}
+
+NWV_EXPORT int nwv_clear_site_cookies(void *handle, const void *url, int request_id) {
+    auto *host = static_cast<Host *>(handle);
+    if (!host || host->destroyed || !host->callback || !host->webview || !host->session
+        || !host->session->cookie_manager || !url || request_id <= 0) {
+        return 0;
+    }
+    const char *current = webkit_web_view_get_uri(host->webview);
+    if (!current || g_strcmp0(current, as_utf8(url)) != 0) {
+        return 0;
+    }
+    g_autoptr(GUri) site = g_uri_parse(current, G_URI_FLAGS_ENCODED, nullptr);
+    if (!site || !g_uri_get_host(site) || !*g_uri_get_host(site)
+        || (g_strcmp0(g_uri_get_scheme(site), "http") && g_strcmp0(g_uri_get_scheme(site), "https"))) {
+        return 0;
+    }
+    webkit_cookie_manager_get_cookies(
+        host->session->cookie_manager, current, host->cancellable, finish_site_cookie_lookup,
+        new SiteCookieRequest(host, request_id)
+    );
     return 1;
 }
 

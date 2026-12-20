@@ -79,6 +79,50 @@ the native browser visible, Tab and Shift+Tab move focus between QML controls
 and the web page. On macOS and Linux, click the native web page to give it
 keyboard focus.
 
+## Zoom, reload and site cookies
+
+`zoomFactor` is writable before and after initialization. It defaults to
+`1.0` and accepts finite values from `0.25` to `5.0`. Observe
+`zoomFactorChanged(factor)` for edits from QML and the browser. Invalid
+writes keep the last value and set `errorString`.
+
+Set `reloadShortcutsEnabled: true` to handle reload keys while the native
+browser has focus. The default is `false`. On supported backends F5 emits
+`reloadRequested(false)` and Ctrl+F5 emits `reloadRequested(true)`. The
+argument is named `clearSite`. The host decides whether to clear cookies
+and when to call `reload()`. If activation fails, the property reverts to
+`false` and `errorString` describes the problem.
+
+`clearSiteCookies()` targets cookies applicable to the current HTTP(S) URL
+confirmed by the native view. Shared domain cookies can affect other pages
+in the same session. The operation never falls back to a session-wide clear.
+It returns `0` and sets `errorString` if the browser or URL is unavailable
+or the backend rejects the request. Otherwise match the positive ID to
+`siteCookiesCleared(requestId)` or `siteCookiesFailed(requestId, error)`.
+Surface loss fails pending requests. Releasing the item cancels delivery.
+Before reloading on success, check that the user is still on the same page.
+
+## JavaScript and capture
+
+Set `documentScript` before first initialization. SideView submits it after
+the built-in message bridge and before the initial navigation on each new
+surface. WebView2 registers scripts asynchronously, so use a page message
+to confirm execution. Scripts can run in subframes and on later navigations.
+Check the frame and origin in the script and treat incoming messages as
+untrusted. The bridge passes strings through and JSON-encodes other values.
+
+```qml
+SideView {
+    url: "https://example.com"
+    documentScript: `
+        if (window === window.top && location.origin === "https://example.com") {
+            window.nativeWebView.postMessage({ type: "ready" })
+        }
+    `
+    onScriptMessageReceived: message => console.log(message)
+}
+```
+
 `runJavaScript(script)` and `captureFrame()` return positive request IDs
 when the operation starts. A return value of `0` indicates a start failure.
 Read `errorString` in that case. Match accepted IDs against the corresponding
@@ -174,6 +218,13 @@ can keep updating as described above. Keep the same `SideView` instance
 during the transition to retain the page and session. If the platform
 destroys the underlying surface, SideView recreates it using the same profile
 and last confirmed URL.
+
+Call `snapshotImage()` while `overlayState === "snapshot"` to get the
+frozen `QImage` shown under the overlay. The image shares its pixels until
+modified and stays fixed as live projections advance. All other states
+return a null image. For cropping, map the selection to image pixels using
+the centered, aspect-preserving fit within the browser item. The image
+dimensions reflect the projection limits and can differ from the viewport.
 
 ## Run the examples
 

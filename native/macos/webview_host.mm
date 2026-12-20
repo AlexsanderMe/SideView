@@ -5,6 +5,7 @@
 #import <WebKit/WebKit.h>
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cmath>
 #include <memory>
 
@@ -56,6 +57,7 @@ struct Host : std::enable_shared_from_this<Host> {
     NWVNavigationDelegate *navigationDelegate = nil;
     NWVUIDelegate *uiDelegate = nil;
     NWVScriptMessageHandler *scriptMessageHandler = nil;
+    id reloadMonitor = nil;
     nwv_event_callback callback = nullptr;
     void *callback_user_data = nullptr;
     nwv_policy_callback policy_callback = nullptr;
@@ -246,6 +248,63 @@ NSHTTPCookie *cookie_from_native(const nwv_cookie *cookie) {
     }
 
     return [NSHTTPCookie cookieWithProperties:properties];
+}
+
+void get_site_cookies(
+    WKHTTPCookieStore *store, NSURL *url, void (^completion)(NSArray<NSHTTPCookie *> *)
+) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    if (@available(macOS 27.0, *)) {
+        [store getCookiesForURL:url completionHandler:completion];
+        return;
+    }
+#endif
+    // Earlier WebKit versions only enumerate the store. Keep the encoded
+    // request path so an escaped slash cannot create a cookie path boundary.
+    NSString *host = url.host.lowercaseString;
+    NSString *path = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES].percentEncodedPath;
+    if (!path.length) {
+        path = @"/";
+    }
+    const bool secure = [url.scheme.lowercaseString isEqualToString:@"https"];
+    struct in_addr address;
+    const bool ip = [host containsString:@":"] || inet_pton(AF_INET, host.UTF8String, &address) == 1;
+    [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+        if (!cookies) {
+            completion(nil);
+            return;
+        }
+        NSMutableArray<NSHTTPCookie *> *matches = [NSMutableArray array];
+        for (NSHTTPCookie *cookie in cookies) {
+            if (cookie.isSecure && !secure) {
+                continue;
+            }
+            NSString *domain = cookie.domain.lowercaseString;
+            // Only a leading dot denotes a domain cookie. Host-only cookies
+            // must never flow from a parent host to one of its subdomains.
+            if ([domain hasPrefix:@"."]) {
+                if (![host isEqualToString:[domain substringFromIndex:1]] && (ip || ![host hasSuffix:domain])) {
+                    continue;
+                }
+            } else if (![host isEqualToString:domain]) {
+                continue;
+            }
+            NSString *prefix = cookie.path;
+            if (prefix.length && [path hasPrefix:prefix]
+                && (path.length == prefix.length || [prefix hasSuffix:@"/"]
+                    || [path characterAtIndex:prefix.length] == '/')) {
+                [matches addObject:cookie];
+            }
+        }
+        completion(matches);
+    }];
+}
+
+void remove_reload_monitor(Host *host) {
+    if (host->reloadMonitor) {
+        [NSEvent removeMonitor:host->reloadMonitor];
+        host->reloadMonitor = nil;
+    }
 }
 
 int capture_snapshot(void *handle, int request_id, bool jpeg, int x, int y, int width, int height) {
@@ -527,6 +586,7 @@ NWV_EXPORT void nwv_destroy(void *handle) {
 
     run_on_main_sync(^{
         host->destroyed = true;
+        remove_reload_monitor(host.get());
         host->callback = nullptr;
         host->policy_callback = nullptr;
         host->capture_callback = nullptr;
@@ -626,6 +686,46 @@ NWV_EXPORT int nwv_set_html(void *handle, const void *html, const void *base_url
     });
 
     return 1;
+}
+
+NWV_EXPORT int nwv_set_reload_shortcuts_enabled(void *handle, int enabled) {
+    auto host = get_host(handle);
+    if (!host || host->destroyed || !host->webview) {
+        return 0;
+    }
+    if (!enabled) {
+        remove_reload_monitor(host.get());
+        return 1;
+    }
+    if (host->reloadMonitor) {
+        return 1;
+    }
+
+    // WebKit may focus an internal view. Intercept before AppKit dispatches
+    // to it, but leave other windows and responders alone.
+    const std::weak_ptr<Host> weak_host = host;
+    host->reloadMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+        handler:^NSEvent *(NSEvent *event) {
+            NSString *key = event.charactersIgnoringModifiers;
+            if (key.length != 1 || [key characterAtIndex:0] != NSF5FunctionKey
+                || (event.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagOption
+                                          | NSEventModifierFlagCommand))) {
+                return event;
+            }
+            auto current = weak_host.lock();
+            NSResponder *responder = event.window.firstResponder;
+            if (!current || current->destroyed || !current->callback || event.window != current->webview.window
+                || ![responder isKindOfClass:NSView.class]
+                || ![(NSView *)responder isDescendantOf:current->webview]) {
+                return event;
+            }
+            if (!event.isARepeat) {
+                const bool control = (event.modifierFlags & NSEventModifierFlagControl) != 0;
+                emit_event(current.get(), NWV_EVENT_RELOAD_REQUESTED, control ? @"clear-site" : @"reload");
+            }
+            return nil;
+        }];
+    return host->reloadMonitor != nil;
 }
 
 NWV_EXPORT int nwv_reload(void *handle) {
@@ -853,6 +953,55 @@ NWV_EXPORT int nwv_clear_cookies(void *handle) {
                 }];
             }
         }];
+    });
+    return 1;
+}
+
+NWV_EXPORT int nwv_clear_site_cookies(void *handle, const void *url, int request_id) {
+    auto host = get_host(handle);
+    if (!host || host->destroyed || !host->callback || !url || request_id <= 0) {
+        return 0;
+    }
+    NSURL *current = host->webview.URL;
+    NSString *scheme = current.scheme.lowercaseString;
+    WKHTTPCookieStore *store = host->dataStore.httpCookieStore;
+    if (!store || !current.host.length || ![current.absoluteString isEqualToString:as_string(url)]
+        || (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"])) {
+        return 0;
+    }
+
+    const std::weak_ptr<Host> weak_host = host;
+    auto complete = ^(bool success) {
+        auto owner = weak_host.lock();
+        emit_event(owner.get(), success ? NWV_EVENT_SITE_COOKIES_CLEARED : NWV_EVENT_SITE_COOKIES_FAILED,
+                   [NSString stringWithFormat:@"%d", request_id]);
+    };
+    get_site_cookies(store, current, ^(NSArray<NSHTTPCookie *> *cookies) {
+        auto owner = weak_host.lock();
+        if (!owner || owner->destroyed) {
+            return;
+        }
+        if (!cookies.count) {
+            complete(cookies != nil);
+            return;
+        }
+        // WKHTTPCookieStore signals completion without a deletion result.
+        // Verify the scope once after every deletion has completed.
+        dispatch_group_t deletes = dispatch_group_create();
+        for (NSHTTPCookie *cookie in cookies) {
+            dispatch_group_enter(deletes);
+            [store deleteCookie:cookie completionHandler:^{
+                dispatch_group_leave(deletes);
+            }];
+        }
+        dispatch_group_notify(deletes, dispatch_get_main_queue(), ^{
+            auto live = weak_host.lock();
+            if (live && !live->destroyed) {
+                get_site_cookies(store, current, ^(NSArray<NSHTTPCookie *> *remaining) {
+                    complete(remaining && !remaining.count);
+                });
+            }
+        });
     });
     return 1;
 }

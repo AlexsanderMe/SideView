@@ -28,13 +28,18 @@ typedef enum nwv_event_type {
     NWV_EVENT_HISTORY_CHANGED = 12,
     NWV_EVENT_LOAD_PROGRESS = 13,
     NWV_EVENT_INIT_FAILED = 14,
-    NWV_EVENT_MOVE_FOCUS_REQUESTED = 15
+    NWV_EVENT_MOVE_FOCUS_REQUESTED = 15,
+    NWV_EVENT_SITE_COOKIES_CLEARED = 16,
+    NWV_EVENT_SITE_COOKIES_FAILED = 17,
+    NWV_EVENT_RELOAD_REQUESTED = 18
 } nwv_event_type;
 
 /* Event text is UTF-16 on Windows and UTF-8 elsewhere. URL_CHANGED carries the
  * current URL; HISTORY_CHANGED has empty text (query can_go_back/forward).
  * LOAD_PROGRESS carries a decimal integer from 0 to 100, when available.
- * INIT_FAILED carries the error and MOVE_FOCUS_REQUESTED carries "next" or "previous". */
+ * INIT_FAILED carries the error and MOVE_FOCUS_REQUESTED carries "next" or "previous".
+ * SITE_COOKIES_CLEARED and SITE_COOKIES_FAILED carry the decimal request ID.
+ * RELOAD_REQUESTED carries "reload" (F5) or "clear-site" (Ctrl+F5). */
 typedef void (*nwv_event_callback)(void *user_data, int event_type, const void *message);
 typedef int (*nwv_policy_callback)(void *user_data, int event_type, const void *message);
 typedef void (*nwv_quick_js_callback)(void *user_data, int request_id, int success, const void *result_or_error);
@@ -97,6 +102,10 @@ NWV_EXPORT int nwv_start_frame_stream(void *handle, int quality, int max_width, 
 NWV_EXPORT int nwv_stop_frame_stream(void *handle);
 NWV_EXPORT int nwv_set_cookie(void *handle, const nwv_cookie *cookie);
 NWV_EXPORT int nwv_clear_cookies(void *handle);
+/* Pass the exact URL_CHANGED HTTP(S) text and a positive request ID. Only cookies
+ * applicable to the current URL are targeted. Returns 1 for one asynchronous
+ * completion, 0 for rejection without an event. Destroy cancels delivery. */
+NWV_EXPORT int nwv_clear_site_cookies(void *handle, const void *url, int request_id);
 NWV_EXPORT int nwv_can_go_back(void *handle);
 NWV_EXPORT int nwv_can_go_forward(void *handle);
 NWV_EXPORT int nwv_set_zoom_factor(void *handle, double factor);
@@ -117,6 +126,9 @@ NWV_EXPORT int nwv_quick_stop(void *handle);
 NWV_EXPORT void nwv_quick_set_visible(void *handle, int visible);
 NWV_EXPORT void nwv_quick_parent_moved(void *handle);
 NWV_EXPORT int nwv_quick_focus(void *handle, int reason);
+/* Quick opt-in after READY, off by default. Consumes the focused browser's reload keys
+ * and requests the action from the host instead of reloading directly. */
+NWV_EXPORT int nwv_set_reload_shortcuts_enabled(void *handle, int enabled);
 
 #ifdef __cplusplus
 }

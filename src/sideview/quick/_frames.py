@@ -391,6 +391,10 @@ class FrameItem(QtQuick.QQuickItem):
             self._notify_synchronized, QtCore.Qt.ConnectionType.QueuedConnection
         )
 
+    @property
+    def frame(self) -> QtGui.QImage:
+        return QtGui.QImage(self._frame)
+
     def set_frame(self, image: QtGui.QImage) -> int:
         """Set the image on the GUI thread and return its Scene Graph revision.
 
